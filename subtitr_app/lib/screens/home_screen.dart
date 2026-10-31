@@ -1,5 +1,8 @@
 import 'dart:async';
-import 'dart:io';import 'package:file_picker/file_picker.dart';
+import 'dart:io';
+import 'dart:ui' show AppExitResponse;
+
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import '../services/desktop_processor_service.dart';
@@ -19,7 +22,7 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final DesktopProcessorService _service = DesktopProcessorService();
   final SettingsStore _settingsStore = SettingsStore();
   AppSettings _settings = const AppSettings();
@@ -110,6 +113,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _loadSettings();
     if (widget.autoScan) {
       // autoScan also gates background startup work (skipped under widget tests,
@@ -136,6 +140,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final settings = await _settingsStore.load();
     final appearance = await _settingsStore.loadAppearance();
     final job = await _settingsStore.loadJobPrefs();
+    final lastResult = await _settingsStore.loadLastResult();
     _service.processEnvironment = settings.toEnvironment();
     if (mounted) {
       setState(() {
@@ -144,6 +149,13 @@ class _HomeScreenState extends State<HomeScreen> {
         _mode = job['mode'] ?? _mode;
         _sourceLang = job['source'] ?? _sourceLang;
         _targetLang = job['target'] ?? _targetLang;
+        // Ilova qayta ochilganda oldingi videoning natijasi bo'sh ekrandan
+        // ko'ra ko'proq foydali — foydalanuvchi so'nggi yakunlangan ishni
+        // darhol ko'radi, qayta ishga tushirishga hojat qolmaydi.
+        if (lastResult != null) {
+          _result = lastResult;
+          _outDir = lastResult.outDir;
+        }
       });
     }
   }
@@ -309,8 +321,26 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _timer?.cancel();
     super.dispose();
+  }
+
+  /// Ilova yopilayotganda joriy jarayonni (va u ishga tushirgan ffmpeg/yt-dlp
+  /// "bolalarini") to'xtatadi — aks holda ular fonda ishlab qolaverardi.
+  /// `didRequestAppExit` — oynaning X tugmasi orqali yopilishi (desktop uchun
+  /// Flutterning rasmiy yo'li); `detached` holati qo'shimcha ehtiyot chorasi.
+  @override
+  Future<AppExitResponse> didRequestAppExit() async {
+    await _service.cancel();
+    return AppExitResponse.exit;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.detached) {
+      _service.cancel();
+    }
   }
 
   Future<void> _startProcessing() async {
@@ -356,6 +386,7 @@ class _HomeScreenState extends State<HomeScreen> {
         _status = 'Yakunlandi';
         _progress = 1;
       });
+      _settingsStore.saveLastResult(result);
     } on ProcessorCancelled {
       if (mounted) {
         setState(() {
@@ -434,7 +465,11 @@ class _HomeScreenState extends State<HomeScreen> {
     // Review/edit screen — returns edited segments, or null if cancelled.
     final edited = await Navigator.of(context).push<List<SubtitleSegment>>(
       MaterialPageRoute(
-        builder: (_) => TranslationEditorScreen(session: session!),
+        builder: (_) => TranslationEditorScreen(
+          session: session!,
+          // Kadr ko'rish kuydiriladigan ko'rinishni AYNAN takrorlashi uchun.
+          appearance: _appearance,
+        ),
       ),
     );
     if (edited == null || !mounted) {
@@ -471,6 +506,7 @@ class _HomeScreenState extends State<HomeScreen> {
         _status = 'Yakunlandi';
         _progress = 1;
       });
+      _settingsStore.saveLastResult(result);
     } on ProcessorCancelled {
       if (mounted) {
         setState(() {
@@ -549,6 +585,7 @@ class _HomeScreenState extends State<HomeScreen> {
           );
           done++;
           if (mounted) setState(() => _result = result);
+          _settingsStore.saveLastResult(result);
         } on ProcessorCancelled {
           break;
         } catch (_) {
@@ -652,15 +689,27 @@ class _HomeScreenState extends State<HomeScreen> {
     return (_videoDuration * factor).round();
   }
 
+  /// Tarjima qiladigan rejimlar — Python tarafdagi `pipeline._prepare_data`
+  /// ichidagi `needs_translation` to'plami bilan AYNAN bir xil bo'lishi kerak.
+  /// Ilgari bu yerda `const needsTr = true` turardi va "Original" rejimlarida
+  /// ham tarjima tokeni va'da qilinardi — aslida hech qanday tarjima
+  /// so'rovi ketmasdi.
+  static const _translatingModes = {
+    'dual', 'dual_vocab', 'translated', 'srt', 'transcript', 'reading', 'all',
+  };
+
+  /// Lug'at tuzadigan rejimlar — `pipeline._prepare_data` dagi `VOCAB_MODES`.
+  static const _vocabModes = {
+    'vocabulary', 'original_vocab', 'dual_vocab', 'all',
+  };
+
   /// Rough token estimate so the user knows about how much they'll spend.
   String get _estimateText {
     if (_videoDuration <= 0) return '';
     final segs = (_videoDuration / 3.5).round();
-    const needsTr = true; // deyarli barcha rejimlar tarjima qiladi
-    final needsVocab = _mode.contains('vocab') || _mode == 'vocabulary' || _mode == 'all';
     var tokens = 0;
-    if (needsTr && _mode != 'vocabulary') tokens += segs * 45;
-    if (needsVocab) tokens += segs * 25;
+    if (_translatingModes.contains(_mode)) tokens += segs * 45;
+    if (_vocabModes.contains(_mode)) tokens += segs * 25;
     if (tokens <= 0) return '~$segs subtitr';
     final k = (tokens / 1000).round();
     return '~$segs subtitr · ~$k ming token';

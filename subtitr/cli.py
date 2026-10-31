@@ -2,14 +2,21 @@
 from __future__ import annotations
 
 import argparse
+import traceback
 
-from .core import KINO_DIR, OUT_DIR, emit, ensure_dirs
+from .cache import cache_usage, clear_cache
+from .core import KINO_DIR, LOG_DIR, OUT_DIR, clean_orphan_tmp, current_log_file, emit, ensure_dirs, install_signal_handlers, log, redact, setup_logging
 from .media import DEFAULT_QUALITY, QUALITY_HEIGHTS, download_video, scan, update_ytdlp
-from .pipeline import install_deps, prepare_session, process, render_session
+from .pipeline import install_deps, prepare_session, preview_frame, process, render_session, subtitle_file
 
 
 def main() -> int:
     ensure_dirs()
+    setup_logging()
+    install_signal_handlers()
+    # Oldingi uzilgan ishlardan qolgan papkalar (SIGKILL yoki dastur tushishi)
+    # shu yerda tozalanadi — ular keshda yuzlab megabayt egallab turardi.
+    clean_orphan_tmp()
     parser = argparse.ArgumentParser(description="Subtitr desktop local processor")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -41,6 +48,16 @@ def main() -> int:
 
     sub.add_parser("update-ytdlp")
 
+    # Kesh ko'rinmas joyda (XDG kesh papkasi) o'sadi — ilovaga uni ko'rsatish
+    # va tozalash imkonini beramiz.
+    sub.add_parser("cache-info")
+    sub.add_parser("log-path")
+    p_clear = sub.add_parser("clear-cache")
+    p_clear.add_argument(
+        "--what", default="downloads",
+        choices=["downloads", "work", "models", "transcripts", "all"],
+    )
+
     # #1 — ikki bosqichli oqim: transkripsiya+tarjima (prepare) → tahrir → render.
     p_prepare = sub.add_parser("prepare")
     p_prepare.add_argument("--video", required=True)
@@ -54,6 +71,30 @@ def main() -> int:
     p_prepare.add_argument("--target-lang", default="uz")
     p_prepare.add_argument("--quality", default=DEFAULT_QUALITY, choices=list(QUALITY_HEIGHTS))
 
+    # Tahrirlash oynasi uchun: bitta kadr + ustida haqiqiy subtitr.
+    p_prev = sub.add_parser("preview")
+    p_prev.add_argument("--session", required=True)
+    p_prev.add_argument("--segments", default=None)
+    p_prev.add_argument("--at", type=float, required=True)
+    p_prev.add_argument("--out", required=True)
+    p_prev.add_argument("--render-mode", default=None)
+    p_prev.add_argument("--font-scale", type=float, default=1.0)
+    p_prev.add_argument("--position", default="bottom", choices=["bottom", "top"])
+    p_prev.add_argument("--sub-color", default="#FFE680")
+    p_prev.add_argument("--orig-style", default="box", choices=["box", "plain"])
+    p_prev.add_argument("--preview-height", type=int, default=540)
+
+    # Tahrirlash oynasidagi pleyer uchun: mpv shu ASS ni o'zi chizadi.
+    p_sub = sub.add_parser("subtitle-file")
+    p_sub.add_argument("--session", required=True)
+    p_sub.add_argument("--segments", default=None)
+    p_sub.add_argument("--out", required=True)
+    p_sub.add_argument("--render-mode", default=None)
+    p_sub.add_argument("--font-scale", type=float, default=1.0)
+    p_sub.add_argument("--position", default="bottom", choices=["bottom", "top"])
+    p_sub.add_argument("--sub-color", default="#FFE680")
+    p_sub.add_argument("--orig-style", default="box", choices=["box", "plain"])
+
     p_render = sub.add_parser("render")
     p_render.add_argument("--session", required=True)
     p_render.add_argument("--segments", default=None)
@@ -65,6 +106,9 @@ def main() -> int:
     p_render.add_argument("--upscale", action="store_true")
 
     args = parser.parse_args()
+    # Hech qanday argument qiymati logga tushmaydi (`--video` yo'li tushadi,
+    # lekin kalitlar faqat muhit o'zgaruvchilarida — ularga tegmaymiz).
+    log.info("--- buyruq: %s ---", args.command)
     try:
         if args.command == "scan":
             emit("done", videos=scan(args.dir), kinoDir=str(KINO_DIR), outDir=str(OUT_DIR))
@@ -79,12 +123,33 @@ def main() -> int:
             emit("done", path=str(path), name=path.name, dir=str(dest))
         elif args.command == "update-ytdlp":
             emit("done", **update_ytdlp())
+        elif args.command == "cache-info":
+            emit("done", **cache_usage())
+        elif args.command == "log-path":
+            emit("done", dir=str(LOG_DIR), file=str(current_log_file()))
+        elif args.command == "clear-cache":
+            emit("done", **clear_cache(args.what))
         elif args.command == "prepare":
             result = prepare_session(
                 args.video, args.mode, args.source_lang, args.target_lang,
                 quality=args.quality,
             )
             emit("done", **result)
+        elif args.command == "preview":
+            emit("done", **preview_frame(
+                args.session, args.at, args.out,
+                segments_path=args.segments, render_mode=args.render_mode,
+                font_scale=args.font_scale, position=args.position,
+                sub_color=args.sub_color, orig_style=args.orig_style,
+                preview_height=args.preview_height,
+            ))
+        elif args.command == "subtitle-file":
+            emit("done", **subtitle_file(
+                args.session, args.out, segments_path=args.segments,
+                render_mode=args.render_mode, font_scale=args.font_scale,
+                position=args.position, sub_color=args.sub_color,
+                orig_style=args.orig_style,
+            ))
         elif args.command == "render":
             result = render_session(
                 args.session, segments_path=args.segments,
@@ -102,8 +167,16 @@ def main() -> int:
             )
             emit("done", **result)
         return 0
+    except KeyboardInterrupt:
+        # Ilova "Bekor qilish" bosganda SIGINT yuboradi — bu xato emas.
+        log.info("foydalanuvchi bekor qildi")
+        emit("error", message="Bekor qilindi")
+        return 130
     except Exception as exc:
-        emit("error", message=str(exc))
+        # Traceback ilgari butunlay yo'qolardi: GUI faqat `str(exc)` ni
+        # ko'rsatar, xato qaysi qatordan kelganini bilish imkoni yo'q edi.
+        log.error("tushdi (%s):\n%s", args.command, redact(traceback.format_exc()))
+        emit("error", message=str(exc), log=str(current_log_file()))
         return 1
 
 

@@ -7,8 +7,8 @@ import threading
 from pathlib import Path
 from typing import NamedTuple
 
-from .core import FFMPEG, ROOT, Segment, Word, _env_float, emit, normalize_word, require_tool, run, wrap_lines
-from .media import probe_duration_seconds, probe_resolution, seconds_to_ass_time
+from .core import FFMPEG, ROOT, Segment, Word, _env_float, emit, log, normalize_word, require_tool, run, stop_child, wrap_lines
+from .media import probe_audio_codec, probe_duration_seconds, probe_resolution, seconds_to_ass_time
 
 
 def ass_escape(text: str) -> str:
@@ -209,15 +209,20 @@ def write_ass(
                 # Sariq quti faqat asl matnni o'rashi kerak, shuning uchun asl
                 # va tarjima alohida hodisa bo'lib yoziladi va MarginV bilan
                 # ustma-ust qo'yiladi (quti tarjima qatorini ham yutmasin).
+                # Quti BorderStyle=3 bo'lgani uchun box_pad (~7px) uning matndan
+                # tashqariga chiqadigan fon-panjarasi — oddiy `gap` buni hisobga
+                # olmagani uchun quti pastki (yoki tepada: yuqori) chekkasi
+                # tarjima qatoriga bir necha piksel kirib ketar edi.
+                gap_box = gap + layout["box_pad"]
                 if alignment == 8:  # tepada: asl yuqorida
                     orig_v = layout["margin_v"]
                     trans_v = orig_v + (
-                        len(orig_lines) * line_h + gap if orig_lines else 0
+                        len(orig_lines) * line_h + gap_box if orig_lines else 0
                     )
                 else:               # pastda: tarjima eng pastda
                     trans_v = layout["margin_v"]
                     orig_v = trans_v + (
-                        len(trans_lines) * line_h + gap if trans_lines else 0
+                        len(trans_lines) * line_h + gap_box if trans_lines else 0
                     )
                 if orig_lines:
                     body = r"\N".join(ass_escape(x) for x in orig_lines)
@@ -247,7 +252,12 @@ def write_ass(
             # Ekranning 75% qismini bosib o'tadi
             distance = round(height * 0.75)
             target_y = base_y - distance
-            duration_sec = 4.0
+            # Kartochka ekranda qancha turadi. Bu SON MINIMAL ORALIQNI ham
+            # belgilaydi: tezlik = masofa/vaqt, oraliq = qator balandligi/tezlik.
+            # 4.0 da oraliq ~0.32s, ya'ni sekundda ~3.2 kartochka. Tez
+            # nutqda (4+ so'z/sek) surilish to'planib, so'zlar tashlanadi —
+            # o'shanda bu sonni kamaytirish kerak (3.0 da ~4.2 kartochka).
+            duration_sec = _env_float("SUBTITR_VOCAB_DURATION", 4.0)
             
             # Tezlik = Masofa / Vaqt (piksellar / sekund)
             speed = distance / duration_sec
@@ -264,6 +274,10 @@ def write_ass(
             sep = "  ·  "
 
             last_start_time = -999.0
+            # Nechta so'z surilish tufayli tashlab ketilgani. Ilgari bu
+            # jimgina bo'lardi: foydalanuvchi ekranda so'z chiqmaganini
+            # ko'rar, lekin sababini bilmasdi.
+            drifted = 0
             
             for item in vocab_words:
                 key = normalize_word(item.word)
@@ -280,6 +294,7 @@ def write_ass(
                 # ancha keyin chiqadi. Bunday so'zni ko'rsatmaymiz — noto'g'ri
                 # joyda chiqqan so'z tomoshabinni chalg'itadi.
                 if actual_start - item.start > max_drift:
+                    drifted += 1
                     continue
                 actual_end = actual_start + duration_sec
                 last_start_time = actual_start
@@ -305,6 +320,15 @@ def write_ass(
                     f"{inline_color(trans_color)}{translation}"
                 )
                 f.write(f"Dialogue: 1,{start},{end},Vocab,,0,0,0,,{body}\n")
+
+            if drifted:
+                emit(
+                    "progress",
+                    message=f"Diqqat: {drifted} so'z kartochkasi sig'madi "
+                            f"(nutq zich). SUBTITR_VOCAB_DURATION ni kamaytirsa "
+                            "ko'proq so'z sig'adi.",
+                    progress=0.66,
+                )
 
 
 _HW_ENCODER_CACHE: str | None = None
@@ -386,6 +410,56 @@ def pick_video_encoder() -> EncoderChoice:
     return presets.get(_HW_ENCODER_CACHE, x264)
 
 
+# MP4 ga to'g'ridan-to'g'ri ko'chirib o'tkazish mumkin bo'lgan audio
+# kodeklari. Boshqalari (opus, vorbis, flac...) AAC ga o'giriladi.
+_MP4_SAFE_AUDIO = {"aac", "mp3", "ac3", "eac3", "alac"}
+AAC_ARGS = ["-c:a", "aac", "-b:a", os.getenv("SUB_AUDIO_BITRATE", "128k")]
+
+
+def audio_args_for(video: Path) -> list[str]:
+    """Audio uchun ffmpeg argumentlari.
+
+    Ilgari audio HAR DOIM AAC 128k ga qayta kodlanardi — hatto manba
+    allaqachon AAC bo'lganda ham. Bu uzun kinoda bekorga vaqt oladi va
+    bitta avlod sifat yo'qotadi. `SUB_AUDIO=aac` eski xatti-harakatni
+    qaytaradi, `SUB_AUDIO=copy` esa majburan ko'chiradi."""
+    mode = os.getenv("SUB_AUDIO", "auto").strip().lower()
+    if mode == "aac":
+        return list(AAC_ARGS)
+    if mode == "copy":
+        return ["-c:a", "copy"]
+    codec = probe_audio_codec(video)
+    if codec in _MP4_SAFE_AUDIO:
+        log.info("audio qayta kodlanmaydi (%s) — ko'chiriladi", codec)
+        return ["-c:a", "copy"]
+    return list(AAC_ARGS)
+
+
+# Apparat DEKODLASH sukut bo'yicha O'CHIQ — atayin.
+#
+# O'lchangan (AMD Lucienne iGPU, VAAPI bilan kodlash, 60s 1080p):
+#
+#   VP9:  CPU dekod 6.0-7.1s   GPU dekod 13.2-13.4s   -> GPU IKKI BARAVAR SEKIN
+#   AV1:  CPU dekod 11.7s      GPU dekod butunlay TUSHADI (kod 69)
+#
+# Sababi ikkita:
+#   1. `ass` filtri CPU xotirasidagi kadrni talab qiladi, shuning uchun har
+#      kadr GPU -> CPU -> GPU bo'ylab yuradi. Umumiy xotirali iGPU da bu
+#      ko'chirish dekodlashdan tejalgan vaqtdan qimmatroq turadi.
+#   2. Bu iGPU (VCN 2.x) AV1 ni dekodlay olmaydi va ffmpeg CPU ga
+#      QAYTMAYDI — xato bilan to'xtaydi. YouTube esa ko'pincha AV1 beradi.
+#
+# Alohida videokartada (katta VRAM va tasma) foydali bo'lishi mumkin,
+# shuning uchun yoqish imkoniyati qoldirilgan: SUB_HWACCEL=vaapi (yoki
+# cuda, qsv). Ishlatishdan oldin O'LCHANG.
+def hwaccel_args() -> list[str]:
+    name = os.getenv("SUB_HWACCEL", "").strip().lower()
+    if not name or name in {"none", "off", "0", "no"}:
+        return []
+    log.info("apparat dekodlash yoqilgan: %s", name)
+    return ["-hwaccel", name]
+
+
 def burn_subtitles(
     video: Path,
     ass_path: Path,
@@ -417,7 +491,7 @@ def burn_subtitles(
             if sharpen:
                 scale_filter += "," + sharpen
 
-    def _run(choice: EncoderChoice) -> tuple[int, str]:
+    def _run(choice: EncoderChoice, audio: list[str]) -> tuple[int, str]:
         enc_name = choice.name
         emit("progress", message=f"Video render qilinmoqda ({enc_name}){suffix}", progress=progress_lo)
         vf = ",".join(
@@ -426,12 +500,12 @@ def burn_subtitles(
         )
         cmd = [
             FFMPEG, "-y",
+            *hwaccel_args(),
             *choice.pre_args,
             "-i", str(video),
             "-vf", vf,
             "-c:v", choice.codec, *choice.args,
-            "-c:a", "aac",
-            "-b:a", "128k",
+            *audio,
             "-movflags", "+faststart",
             "-progress", "pipe:1", "-nostats",
             str(out_path),
@@ -455,38 +529,69 @@ def burn_subtitles(
         stderr_thread.start()
         last_pct = -1
         assert proc.stdout is not None
-        for line in proc.stdout:
-            line = line.strip()
-            if line.startswith("out_time_us=") and total > 0:
-                try:
-                    secs = int(line.split("=", 1)[1]) / 1_000_000.0
-                except ValueError:
-                    continue
-                frac = max(0.0, min(1.0, secs / total))
-                pct = round(frac * 100)
-                if pct != last_pct:
-                    last_pct = pct
-                    emit(
-                        "progress",
-                        message=f"Video render ({enc_name}){suffix} {pct}%",
-                        progress=progress_lo + (progress_hi - progress_lo) * frac,
-                    )
-        proc.wait()
+        try:
+            for line in proc.stdout:
+                line = line.strip()
+                if line.startswith("out_time_us=") and total > 0:
+                    try:
+                        secs = int(line.split("=", 1)[1]) / 1_000_000.0
+                    except ValueError:
+                        continue
+                    frac = max(0.0, min(1.0, secs / total))
+                    pct = round(frac * 100)
+                    if pct != last_pct:
+                        last_pct = pct
+                        emit(
+                            "progress",
+                            message=f"Video render ({enc_name}){suffix} {pct}%",
+                            progress=progress_lo + (progress_hi - progress_lo) * frac,
+                        )
+            proc.wait()
+        except BaseException:
+            # "Bekor qilish" (KeyboardInterrupt) — ffmpeg'ni o'zimiz
+            # to'xtatamiz, aks holda u yetim bo'lib render'ni davom ettiradi.
+            stop_child(proc, "ffmpeg (render)")
+            raise
         stderr_thread.join(timeout=5)
         return proc.returncode, "".join(stderr_chunks)
 
-    choice = pick_video_encoder()
-    code, err = _run(choice)
-    if code != 0 and choice.codec != "libx264":
-        # Apparat kodlash uzildi (drayver/format) — libx264 (CPU) ga qaytamiz.
-        global _HW_ENCODER_CACHE
-        _HW_ENCODER_CACHE = "x264"
-        code, err = _run(
-            EncoderChoice(
-                "libx264",
-                ["-preset", os.getenv("SUB_PRESET", "veryfast"), "-crf", os.getenv("SUB_CRF", "20")],
-                "libx264 (CPU)",
+    # Yarim yozilgan `.mp4` natijalar papkasida qolmasligi kerak: u ochilmaydi,
+    # lekin foydalanuvchi uni tayyor fayl deb o'ylaydi. Shuning uchun render
+    # muvaffaqiyatsiz tugasa (yoki "Bekor qilish" bosilsa) fayl o'chiriladi.
+    def discard_partial() -> None:
+        try:
+            if out_path.exists():
+                out_path.unlink()
+                log.info("yarim render o'chirildi: %s", out_path.name)
+        except OSError:
+            pass
+
+    try:
+        audio = audio_args_for(video)
+        choice = pick_video_encoder()
+        code, err = _run(choice, audio)
+        if code != 0 and audio[1] == "copy":
+            # MP4 muxer ba'zan ko'chirishni rad etadi (g'ayrioddiy profil,
+            # buzilgan yo'lakcha) — o'shanda AAC ga qaytamiz.
+            log.info("audio ko'chirish ishlamadi — AAC ga o'girilmoqda")
+            audio = list(AAC_ARGS)
+            code, err = _run(choice, audio)
+        if code != 0 and choice.codec != "libx264":
+            # Apparat kodlash uzildi (drayver/format) — libx264 (CPU) ga qaytamiz.
+            global _HW_ENCODER_CACHE
+            _HW_ENCODER_CACHE = "x264"
+            code, err = _run(
+                EncoderChoice(
+                    "libx264",
+                    ["-preset", os.getenv("SUB_PRESET", "veryfast"), "-crf", os.getenv("SUB_CRF", "20")],
+                    "libx264 (CPU)",
+                ),
+                audio,
             )
-        )
+    except BaseException:
+        # KeyboardInterrupt ham shu yerga tushadi (SIGTERM -> to'xtatish).
+        discard_partial()
+        raise
     if code != 0:
+        discard_partial()
         raise RuntimeError("Video render xato: " + (err[-900:] or "noma'lum"))

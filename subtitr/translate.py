@@ -5,10 +5,11 @@ import hashlib
 import json
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-from .core import AI_MIN_SPLIT_BATCH, COMMON_WORDS, PHRASES, SOURCE_LANG_NAMES, Segment, TARGET_LANG_NAMES, WORD_RE, _count, _env_float, ai_retry_backoff, ai_throttle, emit, model_candidates, normalize_word
+from .core import AI_DISABLED, AI_MIN_SPLIT_BATCH, SOURCE_LANG_NAMES, Segment, TARGET_LANG_NAMES, WORD_RE, _count, _env_float, ai_retry_backoff, ai_throttle, disable_provider, emit, error_kind, log, model_candidates, normalize_word, offline_phrases, offline_words
 from .cache import _cache_enabled, _load_json, _save_json
 
 
@@ -49,6 +50,77 @@ def indexed_values(data: dict[str, Any], count: int, fallback: list[str]) -> tup
         out_pos.append(pos)
         out_lemma.append(lemma)
     return out_tr, out_pos, out_lemma
+
+
+# Hamma AI so'rovi uchun bitta provayder ro'yxati. Ilgari u ikki joyda
+# (`ai_translate_batch` va `translate_word_list`) so'zma-so'z takrorlangan edi.
+def ai_providers() -> list[tuple[str, Any]]:
+    """Kaliti bor va ish davomida o'chirilmagan provayderlar."""
+    all_providers = [
+        ("openai", "OPENAI_API_KEY", translate_openai),
+        ("claude", "ANTHROPIC_API_KEY", translate_claude),
+        ("gemini", "GEMINI_API_KEY", translate_gemini),
+        ("groq", "GROQ_API_KEY", translate_groq),
+    ]
+    return [
+        (name, fn)
+        for name, env_key, fn in all_providers
+        if os.getenv(env_key) and name not in AI_DISABLED
+    ]
+
+
+# Urinishlar soni. 5 ta ko'p edi: har urinish 4 provayderni aylanib chiqadi,
+# ya'ni bitta to'plam uchun 20 ta chaqiruv. Muvaffaqiyatsizlikdan keyin
+# to'plam baribir ikkiga bo'linib qayta so'raladi, shuning uchun 3 yetarli.
+def ai_attempts() -> int:
+    try:
+        return max(1, int(os.getenv("AI_MAX_ATTEMPTS", "3")))
+    except (TypeError, ValueError):
+        return 3
+
+
+def try_providers(prompt: str, payload: str, accept: Any, label: str) -> tuple[Any, str] | None:
+    """Provayderlarni navbat bilan sinaydi; `accept(javob)` natijani qabul
+    qilsa (yoki `None` qaytarsa — yaramaydi) to'xtaydi.
+
+    Qaytaradi: (natija, provayder nomi) yoki hammasi tushsa `None`.
+
+    Muhim: faqat QAYTA URINISHGA ARZIYDIGAN xatolar takrorlanadi. Yaroqsiz
+    kalit ("auth") provayderni butun ish davomiga o'chiradi — ilgari uzun
+    kinoda har bir to'plam uchun qaytadan urinilar va har biri 6 soniya
+    kutardi."""
+    attempts = ai_attempts()
+    # Shu CHAQIRUV ichida chetlab o'tiladigan provayderlar. `bad_request`
+    # (model eskirgan, so'rov yaroqsiz) ikkinchi urinishda ham o'zgarmaydi,
+    # lekin provayderni butun ish davomiga o'chirib qo'ymaymiz: 400 ba'zan
+    # "matn juda uzun" degani bo'ladi va to'plam ikkiga bo'lingandan keyin
+    # o'sha provayder yana ishlaydi.
+    skip: set[str] = set()
+    for attempt in range(attempts):
+        providers = [(n, f) for n, f in ai_providers() if n not in skip]
+        if not providers:
+            return None
+        for name, fn in providers:
+            try:
+                result = accept(fn(prompt, payload))
+            except Exception as exc:
+                kind = error_kind(exc)
+                if kind == "auth":
+                    # Yaroqsiz kalit — butun ish davomiga o'chiramiz.
+                    disable_provider(name, str(exc))
+                elif kind == "bad_request":
+                    skip.add(name)
+                    log.info("%s: qayta urinilmaydi — %s", name, str(exc)[:160])
+                else:
+                    log.info("%s: %s urinish %d/%d — %s",
+                             name, label, attempt + 1, attempts, str(exc)[:160])
+                continue
+            if result is not None:
+                ai_throttle()
+                return result, name
+        if attempt + 1 < attempts and [n for n, _ in ai_providers() if n not in skip]:
+            ai_retry_backoff(attempt)
+    return None
 
 
 def subtitle_prompt(target_lang: str, source_lang: str, glossary: dict[str, str] | None = None) -> str:
@@ -98,39 +170,28 @@ def ai_translate_batch(
         ensure_ascii=False,
     )
 
-    providers = [
-        ("openai", bool(os.getenv("OPENAI_API_KEY")), translate_openai),
-        ("claude", bool(os.getenv("ANTHROPIC_API_KEY")), translate_claude),
-        ("gemini", bool(os.getenv("GEMINI_API_KEY")), translate_gemini),
-        ("groq", bool(os.getenv("GROQ_API_KEY")), translate_groq),
-    ]
     # Umuman kalit yo'q bo'lsa — kutish va qayta urinishning ma'nosi yo'q
     # (ilgari har bir to'plam uchun 30 soniya behuda kutilardi).
-    if not any(enabled for _, enabled, _ in providers):
-        return [offline_translate_text(text) for text in texts], "offline_dictionary"
+    if not ai_providers():
+        return (
+            [offline_translate_text(t, source_lang, target_lang) for t in texts],
+            "offline_dictionary",
+        )
 
-    errors: list[str] = []
+    def accept(data: str) -> list[str] | None:
+        parsed = json_object_from_text(data)
+        out_tr, _, _ = indexed_values(parsed, len(texts), texts)
+        matched = sum(1 for i, value in enumerate(out_tr) if value and value != texts[i])
+        # Javob to'liq bo'lmasa qolgan qatorlar asl matn bilan qoladi —
+        # to'plamni bo'lib qayta so'raganimiz ma'qul.
+        need = max(1, int(len(texts) * _env_float("TRANSLATE_MIN_COVERAGE", 0.8)))
+        if matched < need:
+            raise RuntimeError(f"AI javobida tarjima kam ({matched}/{len(texts)})")
+        return out_tr
 
-    for attempt in range(5):
-        for name, enabled, fn in providers:
-            if not enabled:
-                continue
-            try:
-                data = fn(prompt, payload)
-                parsed = json_object_from_text(data)
-                out_tr, _, _ = indexed_values(parsed, len(texts), texts)
-                matched = sum(1 for i, value in enumerate(out_tr) if value and value != texts[i])
-                # Javob to'liq bo'lmasa qolgan qatorlar asl matn bilan qoladi —
-                # to'plamni bo'lib qayta so'raganimiz ma'qul.
-                need = max(1, int(len(texts) * _env_float("TRANSLATE_MIN_COVERAGE", 0.8)))
-                if matched < need:
-                    raise RuntimeError(f"AI javobida tarjima kam ({matched}/{len(texts)})")
-                ai_throttle()
-                return out_tr, name
-            except Exception as exc:
-                errors.append(f"{name}: {exc}")
-                continue
-        ai_retry_backoff()
+    got = try_providers(prompt, payload, accept, f"tarjima ({len(texts)} qator)")
+    if got is not None:
+        return got
 
     # Katta to'plam bir marta ishlamasligi ko'pincha vaqtinchalik (limit yoki
     # javob uzunligi) — ikkiga bo'lib qayta urinamiz. Aks holda 50 ta qator
@@ -151,7 +212,10 @@ def ai_translate_batch(
         message=f"Diqqat: {len(texts)} qator tarjima qilinmadi (AI javob bermadi)",
         progress=0.5,
     )
-    return [offline_translate_text(text) for text in texts], "offline_dictionary"
+    return (
+        [offline_translate_text(t, source_lang, target_lang) for t in texts],
+        "offline_dictionary",
+    )
 
 
 def translate_openai(prompt: str, payload: str) -> str:
@@ -250,11 +314,15 @@ def translate_gemini(prompt: str, payload: str) -> str:
 
     client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
     last_error: Exception | None = None
+    # DIQQAT: bu standart `.env.example` dagi GEMINI_MODEL bilan BIR XIL
+    # bo'lishi kerak. Ilgari kodda "gemini-2.5-pro", namunada esa
+    # "gemini-2.5-flash" turardi — `.env` ni o'qigan foydalanuvchi o'zi
+    # kutganidan ancha qimmat modelga tushib qolardi.
     for model in model_candidates(
         "GEMINI_MODEL",
-        "gemini-2.5-pro",
+        "gemini-2.5-flash",
         "GEMINI_FALLBACK_MODELS",
-        ["gemini-2.5-flash", "gemini-2.5-flash-lite"],
+        ["gemini-2.5-flash-lite"],
     ):
         try:
             resp = client.models.generate_content(
@@ -348,8 +416,12 @@ def translate_groq(prompt: str, payload: str) -> str:
     raise RuntimeError(f"Groq tarjima ishlamadi: {last_error}")
 
 
-def offline_translate_text(text: str) -> str:
+def offline_translate_text(text: str, source_lang: str = "en", target_lang: str = "uz") -> str:
     """Kalitsiz ishlaydigan zaxira tarjima — faqat ichki lug'at asosida.
+
+    Til juftligi uchun lug'at bo'lmasa bo'sh satr qaytaradi. Ilgari lug'at
+    bitta tekis to'plam edi va NISHON til hisobga olinmas — rus tiliga
+    tarjima so'ralganda ham o'zbekcha qaytarardi.
 
     Lug'at qamrovi past bo'lsa bo'sh satr qaytaradi: yarim tarjima qilingan
     aralash matn ekranda aytilmagan so'zlar bo'lib ko'rinadi, bo'sh satr esa
@@ -357,11 +429,14 @@ def offline_translate_text(text: str) -> str:
     source = " ".join(text.split())
     if not source:
         return ""
+    words = offline_words(source_lang, target_lang)
+    if not words:
+        return ""   # bu til juftligi uchun lug'at yo'q
 
     # Avval ko'p so'zli iboralar ("thank you" -> "rahmat"), keyin alohida so'zlar.
     working = source
     phrase_hits = 0
-    for phrase, translation in PHRASES.items():
+    for phrase, translation in offline_phrases(source_lang, target_lang).items():
         working, n = re.subn(r"\b" + re.escape(phrase) + r"\b", translation, working, flags=re.I)
         if n:
             phrase_hits += n * len(phrase.split())
@@ -374,7 +449,7 @@ def offline_translate_text(text: str) -> str:
             parts.append(token)
             continue
         key = token.lower().strip("'")
-        translated = COMMON_WORDS.get(key)
+        translated = words.get(key)
         if translated is None:
             translated = token
         else:
@@ -423,19 +498,31 @@ def translate_segments(
     out_texts: list[str | None] = [cached.get(key) for key in keys]
     provider = "cache" if any(t is not None for t in out_texts) else ""
 
+    # To'plamlarni ikkiga ajratamiz: keshdan to'liq chiqqanlari (tekin) va
+    # AI'ga yuborilishi kerak bo'lganlari.
+    todo: list[tuple[int, int]] = []
+    cached_lines = 0
     for start in range(0, total, batch):
         end_i = min(start + batch, total)
-        idxs = list(range(start, end_i))
-        done = end_i
-        frac = done / total if total else 1.0
-        if all(out_texts[i] is not None for i in idxs):
-            emit("progress", message=f"Tarjima {done}/{total} (keshdan)",
-                 progress=progress_lo + (progress_hi - progress_lo) * frac)
-            continue
+        if all(out_texts[i] is not None for i in range(start, end_i)):
+            cached_lines += end_i - start
+        else:
+            todo.append((start, end_i))
+    if cached_lines:
+        emit("progress", message=f"Tarjima: {cached_lines}/{total} qator keshdan",
+             progress=progress_lo)
+
+    def work(span: tuple[int, int]) -> tuple[tuple[int, int], list[str], str]:
+        """Bitta to'plamni tarjima qiladi. Oqimda bajariladi — faqat O'QIYDI
+        (segments, glossary), hech qanday umumiy holatni o'zgartirmaydi."""
+        start, end_i = span
         chunk = segments[start:end_i]
+        # Kontekst MANBA matnidan olinadi, oldingi TARJIMADAN emas —
+        # shuning uchun to'plamlar bir-biriga bog'liq emas va ularni
+        # parallel yuborish natijani o'zgartirmaydi.
         before = [seg.text for seg in segments[max(0, start - ctx):start]]
         after = [seg.text for seg in segments[end_i:end_i + ctx]]
-        translated, provider = ai_translate_batch(
+        translated, used = ai_translate_batch(
             [seg.text for seg in chunk],
             target_lang,
             source_lang=source_lang,
@@ -443,13 +530,44 @@ def translate_segments(
             after=after,
             glossary=glossary,
         )
-        for j, i in enumerate(idxs):
-            out_texts[i] = translated[j] if j < len(translated) else chunk[j].text
+        return span, translated, used
+
+    def absorb(span: tuple[int, int], translated: list[str], used: str) -> None:
+        """Natijani yozadi va keshni saqlaydi — faqat ASOSIY oqimda."""
+        nonlocal provider, done_lines
+        start, end_i = span
+        for j, i in enumerate(range(start, end_i)):
+            out_texts[i] = translated[j] if j < len(translated) else segments[i].text
             cached[keys[i]] = out_texts[i] or ""
         if cache_path is not None and _cache_enabled():
-            _save_json(cache_path, cached)  # har batchdan keyin saqlaymiz
-        emit("progress", message=f"Tarjima {done}/{total}",
+            # Har to'plamdan keyin saqlaymiz: ish uzilsa tayyori yo'qolmaydi.
+            _save_json(cache_path, cached)
+        if used and used != "offline_dictionary":
+            provider = used
+        elif not provider:
+            provider = used
+        done_lines += end_i - start
+        frac = (cached_lines + done_lines) / total if total else 1.0
+        emit("progress", message=f"Tarjima {cached_lines + done_lines}/{total}",
              progress=progress_lo + (progress_hi - progress_lo) * frac)
+
+    done_lines = 0
+    # To'plamlar bir-biriga bog'liq emas, shuning uchun ularni parallel
+    # yuborish mumkin. 2 soatlik kinoda ~40 to'plam bor va ketma-ket
+    # yuborilganda butun vaqt API javobini kutishga ketadi.
+    #
+    # Ishchi oqimlar soni ehtiyotkor olingan: Groq bepul tarifi daqiqadagi
+    # so'rovni cheklaydi, ko'p oqim esa 429 ga olib keladi (keyin backoff
+    # baribir sekinlashtiradi). TRANSLATE_WORKERS=1 — eski ketma-ket xatti-harakat.
+    workers = max(1, int(os.getenv("TRANSLATE_WORKERS", "3")))
+    if workers == 1 or len(todo) <= 1:
+        for span in todo:
+            absorb(*work(span))
+    else:
+        with ThreadPoolExecutor(max_workers=min(workers, len(todo))) as pool:
+            futures = [pool.submit(work, span) for span in todo]
+            for future in as_completed(futures):
+                absorb(*future.result())
 
     # Bo'sh satr — "bu qatorni tarjima qilib bo'lmadi" degani; originalni
     # tarjima o'rniga qo'ymaymiz (aks holda bir gap ikki marta ko'rinadi).
@@ -470,45 +588,163 @@ def _text_key(text: str) -> str:
     return hashlib.sha1(norm.encode("utf-8", "replace")).hexdigest()[:16]
 
 
+# Bitta ism glossariyga tushishi uchun JAMI shuncha marta uchrashi kerak
+# (barcha kelishik shakllari qo'shilib).
+GLOSSARY_MIN_COUNT = 3
+# Nechta ism glossariyga tushadi.
+GLOSSARY_MAX_NAMES = 40
+# AI'ga yuboriladigan shakllar soni chegarasi (bitta to'plamga sig'sin).
+GLOSSARY_MAX_FORMS = 80
+
+# Glossariy ISMLAR va atamalar uchun. Olmosh, fe'l, sifat gap boshida bosh
+# harf bilan kelgani uchun nomzodlikka tushadi, lekin ularni "har doim
+# shunday tarjima qil" deb majburlash tarjimani buzadi.
+_GLOSSARY_SKIP_POS = (
+    "pronoun", "verb", "adjective", "adverb", "preposition",
+    "conjunction", "article", "particle", "interjection", "numeral",
+)
+
+
+def name_frequencies(segments: list[Segment]) -> tuple[dict[str, int], set[str]]:
+    """Bosh harfli tokenlar chastotasi va ulardan ISM bo'lganlari.
+
+    Ism mezoni — token GAP O'RTASIDA bosh harf bilan kelishi. Gap boshida
+    har qanday so'z bosh harf bilan yoziladi, shuning uchun faqat
+    boshda uchraydigan token ism emas (rus matnida "Но", "Он", "Это",
+    "Куда" shunday glossariyga tushib, tarjimonga "bu so'zni DOIM shunday
+    tarjima qil" deb majburlardi).
+
+    Shu mezon `documents.reading_proper_nouns()` da ham ishlatiladi, lekin
+    u yerdan import qilib bo'lmaydi: `documents` qatlam bo'yicha pastda
+    (`documents` -> `vocab` -> `translate`), ya'ni halqa paydo bo'lardi."""
+    freq: dict[str, int] = {}
+    names: set[str] = set()
+    for seg in segments:
+        for n, tok in enumerate(WORD_RE.findall(seg.text)):
+            if len(tok) < 2 or not tok[:1].isupper() or tok.isupper():
+                continue
+            freq[tok] = freq.get(tok, 0) + 1
+            if n:
+                names.add(tok)
+    return freq, names
+
+
+def group_name_forms(
+    forms: list[str], counts: dict[str, int], lemmas: list[str]
+) -> dict[str, list[str]]:
+    """Bir ismning turli shakllarini lemma bo'yicha bitta guruhga yig'adi.
+
+    Rus tilida ism kelishikda o'zgaradi: "Гена", "Гены", "Гене", "Геной" —
+    to'rt xil token, lekin bitta ism. Ilgari ular alohida hisoblanar va
+    har biri alohida tarjima olardi, ya'ni glossariy izchillikni ta'minlash
+    o'rniga o'zi izchilsizlik manbasi bo'lardi."""
+    groups: dict[str, list[str]] = {}
+    for form, lemma in zip(forms, lemmas):
+        key = (lemma or form).strip().lower() or form.lower()
+        groups.setdefault(key, []).append(form)
+    # Guruh ichida eng ko'p uchragan shakl birinchi bo'lsin — tarjima
+    # o'shanisidan olinadi.
+    for key in groups:
+        groups[key].sort(key=lambda f: -counts.get(f, 0))
+    return groups
+
+
 def build_glossary(segments: list[Segment], target_lang: str, source_lang: str) -> dict[str, str]:
     """Film davomida izchillik uchun tez-tez uchraydigan ismlar/atamalarni
     bir marta tarjima qilib, {manba: nishon} lug'atini qaytaradi. AI kaliti
-    bo'lmasa yoki ism topilmasa — bo'sh (izchillik faqat AI bilan mazmunli)."""
-    has_ai = any(os.getenv(k) for k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GROQ_API_KEY"))
-    if not has_ai:
+    bo'lmasa yoki ism topilmasa — bo'sh (izchillik faqat AI bilan mazmunli).
+
+    Ismning HAR BIR shakli bitta nishon shaklga olib keladi, shuning uchun
+    tarjimon "Гена" ni ham, "Гене" ni ham bir xil yozadi."""
+    if not ai_providers():
         return {}
-    # Bosh harfli (ism/atama nomzodi) tokenlarni chastota bo'yicha yig'amiz.
-    freq: dict[str, int] = {}
-    for seg in segments:
-        for tok in WORD_RE.findall(seg.text):
-            if len(tok) >= 2 and tok[:1].isupper() and not tok.isupper():
-                freq[tok] = freq.get(tok, 0) + 1
-    candidates = [w for w, c in sorted(freq.items(), key=lambda x: -x[1]) if c >= 3][:40]
-    if not candidates:
+    counts, proper = name_frequencies(segments)
+    if not counts or not proper:
+        return {}
+    # Shakl darajasida chastota chegarasi QO'YILMAYDI. "Иван" 5 marta,
+    # "Ивану" esa 1 marta uchrashi mumkin — oldin shunday kam uchraydigan
+    # kelishik shakllari tushib qolar va tarjimon ularni izchilsiz
+    # yozaverardi. "Jami 3 marta" sharti guruh yig'ilgandan keyin,
+    # barcha shakllar qo'shilib qo'yiladi.
+    #
+    # Faqat gap o'rtasida ham uchragan tokenlar olinadi (ism mezoni).
+    forms = [
+        w for w, _c in sorted(counts.items(), key=lambda x: -x[1])
+        if w in proper
+    ]
+    forms = forms[:GLOSSARY_MAX_FORMS]
+    if not forms:
         return {}
     try:
-        translations, _pos, _lemma, _prov = translate_word_list(candidates, target_lang)
+        translations, pos_list, lemmas, _prov = translate_word_list(
+            forms, target_lang, source_lang=source_lang
+        )
     except Exception:
         return {}
+
+    by_form_tr = dict(zip(forms, translations))
+    by_form_pos = dict(zip(forms, pos_list))
+    groups = group_name_forms(forms, counts, lemmas)
+
+    # Guruhlarni jami chastota bo'yicha tartiblaymiz: `subtitle_prompt`
+    # glossariyni kesadi, shuning uchun eng muhim ismlar oldinda bo'lsin.
+    ranked = sorted(
+        groups.items(),
+        key=lambda item: -sum(counts.get(f, 0) for f in item[1]),
+    )
+
     glossary: dict[str, str] = {}
-    for src, tgt in zip(candidates, translations):
-        tgt = (tgt or "").strip()
-        if tgt and tgt.lower() != src.lower():
-            glossary[src] = tgt
+    for _lemma, group in ranked[:GLOSSARY_MAX_NAMES]:
+        if sum(counts.get(f, 0) for f in group) < GLOSSARY_MIN_COUNT:
+            continue
+        head = group[0]
+        pos = str(by_form_pos.get(head, "")).lower()
+        if any(skip in pos for skip in _GLOSSARY_SKIP_POS):
+            continue  # olmosh/fe'l/sifat — ism emas
+        target = (by_form_tr.get(head) or "").strip()
+        if not target or target.lower() == head.lower():
+            continue
+        # Guruhning HAMMA shakli bitta nishon shaklga ishora qiladi.
+        for form in group:
+            glossary[form] = target
     return glossary
 
 
-def translate_word_list(words: list[str], target_lang: str) -> tuple[list[str], list[str], list[str], str]:
+# Kontekst gapining uzunlik chegarasi. Butun gapni yuborish token yeydi,
+# juda qisqa bo'lak esa ma'noni ochmaydi.
+VOCAB_CONTEXT_CHARS = 140
+
+
+def translate_word_list(
+    words: list[str],
+    target_lang: str,
+    contexts: list[str] | None = None,
+    source_lang: str = "en",
+) -> tuple[list[str], list[str], list[str], str]:
+    """So'zlarni tarjima qiladi; `contexts` berilsa har so'z o'zi uchragan
+    gap bilan birga yuboriladi.
+
+    Kontekstsiz ko'p ma'noli so'z tasodifiy ma'noda tarjima bo'ladi:
+    ingliz "bank" (qirg'oq / bank), rus "коса" (soch o'rimi / o'roq / tilsimoq).
+    Gap berilganda model to'g'ri ma'noni tanlaydi."""
     if not words:
         return [], [], [], ""
 
+    has_ctx = bool(contexts) and any((c or "").strip() for c in contexts)
     prompt = (
         "Translate each single word to "
         f"{TARGET_LANG_NAMES.get(target_lang, target_lang)}. Use the most common short meaning, "
         "1-3 words. For each word also give: 'pos' = part of speech in English "
         "(pronoun, noun, verb, adjective, adverb, article, preposition, conjunction, numeral, interjection); "
         "'lemma' = the dictionary/base form of the SOURCE word (e.g. plural/inflected -> base form). "
-        "Return a JSON object where keys are the numeric indices and values are objects with 't', 'pos', 'lemma'. "
+        + (
+            "Each item has 'w' (the word to translate) and 'ctx' (the sentence it "
+            "appeared in). Use 'ctx' ONLY to pick the right sense of an ambiguous "
+            "word. Translate 'w' alone — never the sentence — and keep the result "
+            "to 1-3 words in dictionary form. "
+            if has_ctx else ""
+        )
+        + "Return a JSON object where keys are the numeric indices and values are objects with 't', 'pos', 'lemma'. "
         "Example: {\"0\": {\"t\": \"olma\", \"pos\": \"noun\", \"lemma\": \"apple\"}}"
     )
 
@@ -517,49 +753,59 @@ def translate_word_list(words: list[str], target_lang: str) -> tuple[list[str], 
     lemma_list: list[str] = []
     provider = ""
 
-    providers = [
-        ("openai", bool(os.getenv("OPENAI_API_KEY")), translate_openai),
-        ("claude", bool(os.getenv("ANTHROPIC_API_KEY")), translate_claude),
-        ("gemini", bool(os.getenv("GEMINI_API_KEY")), translate_gemini),
-        ("groq", bool(os.getenv("GROQ_API_KEY")), translate_groq),
-    ]
-    if not any(enabled for _, enabled, _ in providers):
-        return ([offline_translate_word(w) for w in words], [""] * len(words),
-                [""] * len(words), "offline_dictionary")
+    if not ai_providers():
+        return ([offline_translate_word(w, source_lang, target_lang) for w in words],
+                [""] * len(words), [""] * len(words), "offline_dictionary")
+
+    # So'z -> kontekst. Xarita ishlatiladi (indeks emas), chunki to'plam
+    # muvaffaqiyatsizlikda ikkiga bo'linib qayta so'raladi va indekslar
+    # o'zgaradi.
+    ctx_by_word: dict[str, str] = {}
+    if has_ctx:
+        for word, ctx in zip(words, contexts or []):
+            text = " ".join((ctx or "").split())[:VOCAB_CONTEXT_CHARS]
+            if text:
+                ctx_by_word[word] = text
 
     def translate_chunk(chunk: list[str]) -> tuple[list[str], list[str], list[str], str]:
         """Bitta to'plamni tarjima qiladi; ishlamasa ikkiga bo'lib qayta uradi."""
-        payload = json.dumps({str(i): w for i, w in enumerate(chunk)}, ensure_ascii=False)
-        for _attempt in range(3):
-            for name, enabled, fn in providers:
-                if not enabled:
-                    continue
-                try:
-                    parsed = json_object_from_text(fn(prompt, payload))
-                    c_tr, c_pos, c_lemma = indexed_values(
-                        parsed, len(chunk), [offline_translate_word(w) for w in chunk]
-                    )
-                    matched = sum(
-                        1 for i, tr in enumerate(c_tr)
-                        if tr and tr.lower() != chunk[i].lower()
-                        and tr != offline_translate_word(chunk[i])
-                    )
-                    # Model to'plamning bir qismiga javob bermasligi mumkin —
-                    # o'shanda qolgan so'zlar o'z-o'ziga "tarjima" bo'lib
-                    # qoladi va lug'atdan tushib ketadi (ekranda o'sha
-                    # daqiqalarda kartochka chiqmaydi). Shuning uchun javob
-                    # deyarli to'liq bo'lishini talab qilamiz; bo'lmasa
-                    # to'plam ikkiga bo'linib qayta so'raladi.
-                    need = max(1, int(len(chunk) * _env_float("VOCAB_MIN_COVERAGE", 0.8)))
-                    if matched < need:
-                        raise RuntimeError(
-                            f"Lug'atda yetarli tarjima qilinmadi ({matched}/{len(chunk)})"
-                        )
-                    ai_throttle()
-                    return c_tr, c_pos, c_lemma, name
-                except Exception:
-                    continue
-            ai_retry_backoff()
+        if has_ctx:
+            payload = json.dumps(
+                {
+                    str(i): {"w": w, "ctx": ctx_by_word.get(w, "")}
+                    for i, w in enumerate(chunk)
+                },
+                ensure_ascii=False,
+            )
+        else:
+            payload = json.dumps({str(i): w for i, w in enumerate(chunk)}, ensure_ascii=False)
+
+        def accept(data: str) -> tuple[list[str], list[str], list[str]] | None:
+            c_tr, c_pos, c_lemma = indexed_values(
+                json_object_from_text(data), len(chunk),
+                [offline_translate_word(w, source_lang, target_lang) for w in chunk],
+            )
+            matched = sum(
+                1 for i, tr in enumerate(c_tr)
+                if tr and tr.lower() != chunk[i].lower()
+                and tr != offline_translate_word(chunk[i], source_lang, target_lang)
+            )
+            # Model to'plamning bir qismiga javob bermasligi mumkin —
+            # o'shanda qolgan so'zlar o'z-o'ziga "tarjima" bo'lib qoladi va
+            # lug'atdan tushib ketadi (ekranda o'sha daqiqalarda kartochka
+            # chiqmaydi). Shuning uchun javob deyarli to'liq bo'lishini
+            # talab qilamiz; bo'lmasa to'plam ikkiga bo'linib qayta so'raladi.
+            need = max(1, int(len(chunk) * _env_float("VOCAB_MIN_COVERAGE", 0.8)))
+            if matched < need:
+                raise RuntimeError(
+                    f"Lug'atda yetarli tarjima qilinmadi ({matched}/{len(chunk)})"
+                )
+            return c_tr, c_pos, c_lemma
+
+        got = try_providers(prompt, payload, accept, f"lug'at ({len(chunk)} so'z)")
+        if got is not None:
+            (c_tr, c_pos, c_lemma), name = got
+            return c_tr, c_pos, c_lemma, name
 
         # Katta to'plam bir marta ishlamasligi ko'pincha vaqtinchalik. Ikkiga
         # bo'lib qayta urinamiz — aks holda butun bir bo'lak so'z tarjimasiz
@@ -577,8 +823,8 @@ def translate_word_list(words: list[str], target_lang: str) -> tuple[list[str], 
             message=f"Diqqat: {len(chunk)} so'z lug'atga tarjima qilinmadi",
             progress=0.58,
         )
-        return ([offline_translate_word(w) for w in chunk], [""] * len(chunk),
-                [""] * len(chunk), "offline_dictionary")
+        return ([offline_translate_word(w, source_lang, target_lang) for w in chunk],
+                [""] * len(chunk), [""] * len(chunk), "offline_dictionary")
 
     batch_size = max(20, int(os.getenv("VOCAB_BATCH", "80")))
     for start in range(0, len(words), batch_size):
@@ -592,5 +838,5 @@ def translate_word_list(words: list[str], target_lang: str) -> tuple[list[str], 
     return tr_list, pos_list, lemma_list, provider
 
 
-def offline_translate_word(word: str) -> str:
-    return COMMON_WORDS.get(normalize_word(word), word)
+def offline_translate_word(word: str, source_lang: str = "en", target_lang: str = "uz") -> str:
+    return offline_words(source_lang, target_lang).get(normalize_word(word), word)

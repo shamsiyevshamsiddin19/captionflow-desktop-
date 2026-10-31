@@ -7,17 +7,18 @@ import os
 import shutil
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .core import CACHE_DIR, OUT_DIR, Segment, TMP_DIR, USAGE, VENV_DIR, Word, emit, ensure_dirs, normalize_lang_code, require_tool, reset_usage, run, safe_stem, venv_python
+from .core import CACHE_DIR, FFMPEG, OUT_DIR, REQUIREMENTS_FILE, Segment, TMP_DIR, USAGE, VENV_DIR, Word, emit, ensure_dirs, normalize_lang_code, require_disk_space, require_tool, reset_usage, run, safe_stem, venv_python
 from .media import normalize_video_path, probe_resolution, quality_height, write_srt
 from .transcribe import get_transcription
 from .cache import _cache_enabled, _load_json, _save_json, cache_dir_for, load_transcription, save_transcription
 from .translate import build_glossary, translate_segments
 from .clean import clean_transcription, enforce_reading_speed, filter_words, polish_segments
 from .vocab import build_vocabulary, entry_helper, is_translit_only
-from .subtitles import burn_subtitles, write_ass
+from .subtitles import ass_fonts_option, burn_subtitles, write_ass
 from .documents import build_reading_blocks, build_sentence_pairs, reading_meta, reading_title, reading_vocab_map, write_docx_transcript, write_docx_vocab, write_md_reading, write_pdf_reading, write_txt_reading, write_txt_transcript, write_txt_vocab
 
 
@@ -27,7 +28,6 @@ def _prepare_data(
     source_lang: str,
     target_lang: str,
     quality: str | None = None,
-    upscale: bool = False,
 ) -> dict[str, Any]:
     """Transkripsiya + (kerak bo'lsa) tarjima + lug'at. Renderlashga kerak
     bo'lgan hamma narsani lug'at (dict) qilib qaytaradi. `process()` (bir-martalik
@@ -38,6 +38,10 @@ def _prepare_data(
     require_tool("ffmpeg")
     require_tool("ffprobe")
     video = normalize_video_path(video_value, quality=quality)
+    # Transkripsiya uchun siqilmagan WAV ajratiladi (~1 GB/soat) — joy
+    # yetmasa buni HOZIR aytish kerak, ffmpeg tushunarsiz xato berganidan
+    # ko'ra yaxshiroq.
+    require_disk_space(video, TMP_DIR, factor=1.6)
     stem = safe_stem(video.name)
     job_tmp = Path(tempfile.mkdtemp(prefix=stem + "_", dir=str(TMP_DIR)))
 
@@ -106,7 +110,10 @@ def _prepare_data(
         entries: list[dict[str, Any]] = []
         # Nom ichidagi versiya: lug'at tuzish mantig'i o'zgarganda eski
         # (yarim bo'sh) lug'at qaytarilib turmasin.
-        vocab_cache = cdir / f"vocab_v2_{effective_lang}_{target_lang}.json"
+        # v3 — lug'at tarjimasiga kontekst gapi qo'shildi. Versiya
+        # oshirilmasa eski (kontekstsiz, shuning uchun yomonroq) lug'at
+        # keshdan qaytarilaverardi va tuzatish ko'rinmasdi.
+        vocab_cache = cdir / f"vocab_v3_{effective_lang}_{target_lang}.json"
         cached_vocab = _load_json(vocab_cache) if _cache_enabled() else None
         if isinstance(cached_vocab, list) and cached_vocab:
             # Tayyor lug'at bo'lsa, uni HAR QANDAY rejim ishlatadi — tekin.
@@ -116,7 +123,9 @@ def _prepare_data(
             entries = cached_vocab
         elif needs_vocab:
             emit("progress", message="Lug'at tuzilmoqda", progress=0.58)
-            entries = build_vocabulary(words, effective_lang, target_lang)
+            entries = build_vocabulary(
+                words, effective_lang, target_lang, segments=original
+            )
             if _cache_enabled():
                 _save_json(vocab_cache, entries)
         # "Yordamchi so'z" belgisi — so'z va tildan kelib chiqadigan sof
@@ -137,6 +146,11 @@ def _prepare_data(
             segments.append({
                 "start": round(seg.start, 3),
                 "end": round(seg.end, 3),
+                # Model shu qatorga qanchalik ishonadi (0..1) yoki null.
+                # Tahrirlash oynasi shu bilan "shubhali qator" ni belgilaydi.
+                "confidence": (
+                    round(seg.confidence, 3) if seg.confidence is not None else None
+                ),
                 # Cho'zilmagan oxir: `enforce_reading_speed` subtitr oxirini
                 # keyingisiga tegguncha uzaytiradi, shuning uchun "end" dan
                 # nutqdagi jimlikni bilib bo'lmaydi. "O'qish uchun matn"
@@ -168,33 +182,67 @@ def _prepare_data(
             shutil.rmtree(job_tmp, ignore_errors=True)
 
 
-def _render_outputs(
-    job: dict[str, Any],
-    font_scale: float = 1.0,
-    position: str = "bottom",
-    sub_color: str = "#FFE680",
-    orig_style: str = "box",
-    quality: str | None = None,
-    upscale: bool = False,
-) -> dict[str, Any]:
-    """`_prepare_data()` qaytargan (yoki foydalanuvchi tahrirlagan) `job`dan
-    SRT/ASS/DOCX fayllar va subtitr kuydirilgan videoni tayyorlaydi."""
-    ensure_dirs()
-    require_tool("ffmpeg")
-    require_tool("ffprobe")
-    video = normalize_video_path(str(job["video"]))
-    stem = safe_stem(str(job.get("stem") or video.name))
-    mode = str(job["mode"])
-    effective_lang = str(job.get("sourceLang") or "en")
-    target_lang = str(job.get("targetLang") or "uz")
-    transcriber = str(job.get("transcriber") or "")
-    provider = str(job.get("translator") or "none")
-    width = int(job.get("width") or 1280)
-    height = int(job.get("height") or 720)
+# Videoga subtitr KUYDIRADIGAN rejimlar (qolganlari faqat fayl yozadi).
+VIDEO_MODES = {"original", "dual", "original_vocab", "dual_vocab", "translated"}
 
+# "Hammasi" rejimi nimalarni beradi. Video BITTA — `dual_vocab` (original +
+# tarjima + lug'at, ya'ni eng to'liq variant).
+#
+# Ilgari bu yerda `original_vocab` ham bor edi, ya'ni ikkita to'liq render
+# ketardi. Render eng sekin bosqich va to'siq GPU kodlagichi: 60 soniyalik
+# 1080p da bitta chiqish 6.1s, ikkitasi 12.2s. Bitta o'tishda ikki chiqish
+# (filter_complex split) 11.3s, ikki jarayon parallel 10.7s berdi — 7-12%,
+# chunki kodlagich ikki oqimni tezroq qila olmaydi. Demak yagona haqiqiy
+# tejash kerak bo'lmagan videoni render qilmaslik. Interfeys ham "Hammasi"
+# uchun "Video" deb birlikda yozadi.
+ALL_MODE_OUTPUTS = ["dual_vocab", "srt", "transcript", "reading", "vocabulary"]
+
+
+def modes_for(mode: str) -> list[str]:
+    """Berilgan rejim qaysi chiqishlarni beradi."""
+    return list(ALL_MODE_OUTPUTS) if mode == "all" else [mode]
+
+
+def _opt_float(value: Any) -> float | None:
+    """Sessiya JSON'idan ixtiyoriy son (null yoki yaroqsiz bo'lsa None)."""
+    try:
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+@dataclass
+class RenderData:
+    """`job` dan ASS yasash uchun kerak bo'lgan hamma narsa.
+
+    `_render_outputs` va `preview_frame` IKKALASI ham shuni ishlatadi —
+    shunda ko'rish oynasidagi kadr kuydirilgan videodan farq qilmaydi
+    (shrift, quti, joylashuv, lug'at kartochkasi bir xil)."""
+
+    video: Path
+    stem: str
+    mode: str
+    source_lang: str
+    target_lang: str
+    transcriber: str
+    translator: str
+    width: int
+    height: int
+    display_original: list[Segment]
+    translated: list[Segment] | None
+    reading_source: list[Segment]
+    reading_translated: list[Segment] | None
+    words: list[Word]
+    entries: list[dict[str, Any]]
+    vocab_map: dict[str, str]
+
+
+def _render_data(job: dict[str, Any]) -> RenderData:
+    video = normalize_video_path(str(job["video"]))
     seg_data = job.get("segments") or []
     display_original = [
-        Segment(float(s["start"]), float(s["end"]), str(s.get("original", "")))
+        Segment(float(s["start"]), float(s["end"]), str(s.get("original", "")),
+                _opt_float(s.get("confidence")))
         for s in seg_data
     ]
     has_tr = any((str(s.get("translated") or "")).strip() for s in seg_data)
@@ -219,21 +267,61 @@ def _render_outputs(
         ]
         if has_tr else None
     )
-    words = [Word(float(w[0]), float(w[1]), str(w[2])) for w in (job.get("words") or [])]
     entries: list[dict[str, Any]] = list(job.get("vocab") or [])
-    # Ism va o'zlashmalar kartochkaga chiqmaydi ("Чебурашка · Cheburashka"
-    # ekranda joy egallaydi-yu, hech narsa o'rgatmaydi).
-    vocab_map = {
-        str(e["word"]): str(e["translation"])
-        for e in entries
-        if not is_translit_only(e)
-    }
+    return RenderData(
+        video=video,
+        stem=safe_stem(str(job.get("stem") or video.name)),
+        mode=str(job["mode"]),
+        source_lang=str(job.get("sourceLang") or "en"),
+        target_lang=str(job.get("targetLang") or "uz"),
+        transcriber=str(job.get("transcriber") or ""),
+        translator=str(job.get("translator") or "none"),
+        width=int(job.get("width") or 1280),
+        height=int(job.get("height") or 720),
+        display_original=display_original,
+        translated=translated,
+        reading_source=reading_source,
+        reading_translated=reading_translated,
+        words=[Word(float(w[0]), float(w[1]), str(w[2])) for w in (job.get("words") or [])],
+        entries=entries,
+        # Ism va o'zlashmalar kartochkaga chiqmaydi ("Чебурашка · Cheburashka"
+        # ekranda joy egallaydi-yu, hech narsa o'rgatmaydi).
+        vocab_map={
+            str(e["word"]): str(e["translation"])
+            for e in entries
+            if not is_translit_only(e)
+        },
+    )
+
+
+def _render_outputs(
+    job: dict[str, Any],
+    font_scale: float = 1.0,
+    position: str = "bottom",
+    sub_color: str = "#FFE680",
+    orig_style: str = "box",
+    quality: str | None = None,
+    upscale: bool = False,
+) -> dict[str, Any]:
+    """`_prepare_data()` qaytargan (yoki foydalanuvchi tahrirlagan) `job`dan
+    SRT/ASS/DOCX fayllar va subtitr kuydirilgan videoni tayyorlaydi."""
+    ensure_dirs()
+    require_tool("ffmpeg")
+    require_tool("ffprobe")
+    data = _render_data(job)
+    video, stem, mode = data.video, data.stem, data.mode
+    # Render chiqishi manbaga yaqin hajmda bo'ladi; "all" rejimida ikkita.
+    require_disk_space(video, OUT_DIR, factor=2.2)
+    effective_lang, target_lang = data.source_lang, data.target_lang
+    transcriber, provider = data.transcriber, data.translator
+    width, height = data.width, data.height
+    display_original, translated = data.display_original, data.translated
+    reading_source, reading_translated = data.reading_source, data.reading_translated
+    words, entries, vocab_map = data.words, data.entries, data.vocab_map
 
     emit("progress", message="Fayllar tayyorlanmoqda", progress=0.60)
 
-    modes_to_render = [mode]
-    if mode == "all":
-        modes_to_render = ["dual_vocab", "original_vocab", "srt", "transcript", "reading", "vocabulary"]
+    modes_to_render = modes_for(mode)
     VOCAB_MODES = {"vocabulary", "original_vocab", "dual_vocab"}
     needs_vocab = any(m in VOCAB_MODES for m in modes_to_render)
 
@@ -320,21 +408,16 @@ def _render_outputs(
         add_output("txt", "Lug'at TXT", txt)
         add_output("docx", "Lug'at DOCX", docx)
 
-    render_modes = [
-        m for m in modes_to_render
-        if m in {"original", "dual", "original_vocab", "dual_vocab", "translated"}
-    ]
+    render_modes = [m for m in modes_to_render if m in VIDEO_MODES]
     n_render = max(1, len(render_modes))
     for i, render_mode in enumerate(render_modes):
         emit("progress", message=f"ASS tayyorlanmoqda: {render_mode}", progress=0.66)
         ass = job_out_dir / f"{stem}_{render_mode}.ass"
         out = job_out_dir / f"{stem}_{render_mode}.mp4"
-        use_trans = translated if render_mode in {"dual", "dual_vocab", "translated"} else None
-        use_words = words if render_mode in {"original_vocab", "dual_vocab"} else None
-        write_ass(
-            ass, display_original, use_trans, use_words, vocab_map, width, height,
-            font_scale=font_scale, position=position, trans_color=sub_color,
-            orig_style=orig_style, show_original=render_mode != "translated",
+        # Render, kadr ko'rish va pleyer UCHALASI ham shu yozuvchidan
+        # o'tadi — ko'rinish ajralib ketishi mumkin emas.
+        _write_mode_ass(
+            ass, data, render_mode, font_scale, position, sub_color, orig_style
         )
         add_output("ass", f"{render_mode} ASS", ass)
         # Render progressini bir necha video orasida bo'lib ko'rsatamiz.
@@ -367,6 +450,161 @@ def _render_outputs(
     }
 
 
+# Sessiya fayli ("prepare" natijasi) versiyasi. `_prepare_data` qaytargan
+# tuzilma o'zgarganda SHUNI OSHIRING: eski fayl jimgina yarim ishlashdan
+# ko'ra (masalan "rawEnd" yo'qligi sababli abzatslar noto'g'ri bo'linishi)
+# tushunarli xato berib, foydalanuvchini qaytadan tayyorlashga yuborgani
+# yaxshi.
+#   1 — birinchi versiya (versiya raqami yo'q edi)
+#   2 — segmentlarda "rawEnd" paydo bo'ldi
+SESSION_VERSION = 2
+
+
+def _load_session(session_path: str, segments_path: str | None = None) -> dict[str, Any]:
+    """Seans faylini o'qiydi va (berilgan bo'lsa) tahrirlangan segmentlarni
+    qo'yadi. `render_session` ham, `preview_frame` ham shuni ishlatadi."""
+    data = _load_json(Path(session_path))
+    if not isinstance(data, dict) or not data.get("segments"):
+        raise RuntimeError("Seans fayli topilmadi yoki buzilgan.")
+    version = int(data.get("sessionVersion", 1) or 1)
+    if version != SESSION_VERSION:
+        raise RuntimeError(
+            f"Seans fayli eski ({version}-versiya, hozir {SESSION_VERSION}). "
+            "Videoni qaytadan tayyorlang — matn va tarjima keshdan olinadi, "
+            "AI'ga qayta so'rov ketmaydi."
+        )
+    if segments_path:
+        edited = _load_json(Path(segments_path))
+        if isinstance(edited, list) and edited:
+            # Foydalanuvchi tahrirlagan segmentlar butunlay almashtiradi.
+            data["segments"] = edited
+    return data
+
+
+def _visual_mode(data: "RenderData", render_mode: str | None) -> str:
+    """Kuydiriladigan ko'rinish rejimini tanlaydi.
+
+    Hujjat rejimlarida ("srt", "reading") kuydirilgan subtitr yo'q —
+    ko'rish uchun eng to'liq ko'rinishni olamiz."""
+    mode = render_mode or data.mode
+    if mode == "all":
+        return next((m for m in modes_for("all") if m in VIDEO_MODES), "dual_vocab")
+    return mode if mode in VIDEO_MODES else "dual_vocab"
+
+
+def _write_mode_ass(
+    path: Path,
+    data: "RenderData",
+    mode: str,
+    font_scale: float,
+    position: str,
+    sub_color: str,
+    orig_style: str,
+) -> Path:
+    """Berilgan rejim uchun ASS yozadi — render, kadr ko'rish va pleyer
+    UCHALASI ham shu funksiyadan o'tadi, shuning uchun ko'rinish bir xil."""
+    write_ass(
+        path,
+        data.display_original,
+        data.translated if mode in {"dual", "dual_vocab", "translated"} else None,
+        data.words if mode in {"original_vocab", "dual_vocab"} else None,
+        data.vocab_map,
+        data.width,
+        data.height,
+        font_scale=font_scale,
+        position=position,
+        trans_color=sub_color,
+        orig_style=orig_style,
+        show_original=mode != "translated",
+    )
+    return path
+
+
+def subtitle_file(
+    session_path: str,
+    out_path: str,
+    segments_path: str | None = None,
+    render_mode: str | None = None,
+    font_scale: float = 1.0,
+    position: str = "bottom",
+    sub_color: str = "#FFE680",
+    orig_style: str = "box",
+) -> dict[str, Any]:
+    """Seans uchun ASS faylini yozadi va yo'lini qaytaradi.
+
+    Tahrirlash oynasidagi pleyer uchun: mpv ASS ni libass bilan O'ZI
+    chizadi, shuning uchun jonli ko'rishda subtitr aynan kuydirilgandek
+    chiqadi — alohida ko'rinish kodi yozish kerak emas."""
+    ensure_dirs()
+    job = _load_session(session_path, segments_path)
+    data = _render_data(job)
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    mode = _visual_mode(data, render_mode)
+    _write_mode_ass(out, data, mode, font_scale, position, sub_color, orig_style)
+    return {"path": str(out), "mode": mode, "video": str(data.video)}
+
+
+def preview_frame(
+    session_path: str,
+    at: float,
+    out_path: str,
+    segments_path: str | None = None,
+    render_mode: str | None = None,
+    font_scale: float = 1.0,
+    position: str = "bottom",
+    sub_color: str = "#FFE680",
+    orig_style: str = "box",
+    preview_height: int = 540,
+) -> dict[str, Any]:
+    """Berilgan soniyadan BITTA kadr chiqaradi, ustiga haqiqiy subtitr bilan.
+
+    Ilova tahrirlash oynasida shuni ko'rsatadi: kuydirishni kutmasdan
+    subtitr qanday chiqishini ko'rish mumkin — shrift, sariq quti,
+    joylashuv va lug'at kartochkasi bilan. ASS `_render_data()` orqali
+    renderning AYNAN o'zi bilan yasaladi, shuning uchun ko'rinish
+    yakuniy videodan farq qilmaydi."""
+    ensure_dirs()
+    require_tool("ffmpeg")
+    job = _load_session(session_path, segments_path)
+    data = _render_data(job)
+
+    mode = _visual_mode(data, render_mode)
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="preview_", dir=str(TMP_DIR)))
+    try:
+        ass = tmp_dir / "preview.ass"
+        _write_mode_ass(
+            ass, data, mode, font_scale, position, sub_color, orig_style
+        )
+        # `-ss` kirishdan OLDIN — tez qidirish. `-copyts` SHART: usiz ffmpeg
+        # vaqtlarni 0 ga qaytaradi va `ass` filtri o'sha daqiqadagi subtitrni
+        # topa olmaydi (kadr bo'sh chiqadi).
+        filters = f"ass={ass.name}{ass_fonts_option()}"
+        if preview_height and data.height > preview_height:
+            filters += f",scale=-2:{preview_height}:flags=lanczos"
+        proc = run(
+            [
+                FFMPEG, "-y", "-v", "error",
+                "-ss", f"{max(0.0, at):.3f}", "-copyts",
+                "-i", str(data.video),
+                "-vf", filters,
+                "-frames:v", "1", "-q:v", "2",
+                str(out),
+            ],
+            cwd=tmp_dir,
+        )
+        if proc.returncode != 0 or not out.exists() or out.stat().st_size == 0:
+            raise RuntimeError(
+                "Kadr chiqarib bo'lmadi: " + (proc.stderr[-400:] or "noma'lum")
+            )
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    return {"path": str(out), "at": round(at, 3), "mode": mode}
+
+
 def _session_path_for(job: dict[str, Any]) -> Path:
     d = CACHE_DIR / "sessions"
     d.mkdir(parents=True, exist_ok=True)
@@ -379,6 +617,7 @@ def prepare_session(video_value: str, mode: str, source_lang: str, target_lang: 
     """Renderlashdan OLDIN transkripsiya+tarjimani tayyorlab, seans faylига saqlaydi.
     Foydalanuvchi tarjimalarni ko'rib/tahrirlab, keyin `render` bilan yakunlaydi."""
     job = _prepare_data(video_value, mode, source_lang, target_lang, quality=quality)
+    job["sessionVersion"] = SESSION_VERSION
     session_path = _session_path_for(job)
     session_path.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
     return {
@@ -406,14 +645,7 @@ def render_session(
 ) -> dict[str, Any]:
     """Seans faylini (va agar berilgan bo'lsa, tahrirlangan segmentlarni) o'qib,
     videoni renderlaydi."""
-    data = _load_json(Path(session_path))
-    if not isinstance(data, dict) or not data.get("segments"):
-        raise RuntimeError("Seans fayli topilmadi yoki buzilgan.")
-    if segments_path:
-        edited = _load_json(Path(segments_path))
-        if isinstance(edited, list) and edited:
-            # Foydalanuvchi tahrirlagan segmentlar butunlay almashtiradi.
-            data["segments"] = edited
+    data = _load_session(session_path, segments_path)
     return _render_outputs(
         data, font_scale=font_scale, position=position,
         sub_color=sub_color, orig_style=orig_style, quality=quality,
@@ -441,20 +673,53 @@ def process(
     )
 
 
+# Zaxira ro'yxat — `desktop_requirements.txt` topilmaganda (masalan ilova
+# faqat `subtitr/` paketi bilan ko'chirilgan bo'lsa) ishlatiladi.
+FALLBACK_PACKAGES = [
+    "python-dotenv>=1.0.0",
+    "groq>=0.11.0",
+    "openai>=1.40.0",
+    "google-genai>=1.0.0",
+    "anthropic>=0.40.0",
+    "python-docx>=1.1.2",
+    "reportlab>=4.0.0",
+    # Lokal transkripsiya zaxirasi SHU paketdan keladi. Undan ham muhimi:
+    # Groq yo'lidagi nutq tekshiruvi (`transcribe.speech_regions`,
+    # `_speech_seconds_vad`) ham `faster_whisper.vad` ni import qiladi va
+    # paket bo'lmasa jimgina `except` ga tushadi — ya'ni to'qilgan matnga
+    # qarshi himoya butunlay o'chib qoladi, foydalanuvchi esa buni bilmaydi.
+    "faster-whisper>=1.1.0",
+]
+
+
+def required_packages() -> list[str]:
+    """O'rnatiladigan paketlar ro'yxati — `desktop_requirements.txt` dan.
+
+    Build skripti ham aynan shu faylni ishlatadi (`linux/build.sh`), shuning
+    uchun ro'yxat bitta joyda turadi. Ilgari u shu funksiya ichida qo'lda
+    takrorlangan edi va `faster-whisper` o'sha nusxadan tushib qolgan edi."""
+    try:
+        raw = REQUIREMENTS_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return list(FALLBACK_PACKAGES)
+    packages: list[str] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        # Qator oxiridagi izoh ("paket>=1.0  # nima uchun") kesiladi.
+        line = line.split(" #", 1)[0].strip()
+        if line:
+            packages.append(line)
+    return packages or list(FALLBACK_PACKAGES)
+
+
 def install_deps() -> None:
     if getattr(sys, 'frozen', False):
         emit("done", message="Dastur qadoqlangan, paketlar ichida mavjud")
         return
-        
-    packages = [
-        "python-dotenv>=1.0.0",
-        "groq>=0.11.0",
-        "openai>=1.40.0",
-        "google-genai>=1.0.0",
-        "anthropic>=0.40.0",
-        "python-docx>=1.1.2",
-        "reportlab>=4.0.0",
-    ]
+
+    packages = required_packages()
     # Debian/Ubuntu (PEP 668) tizim Python'iga `pip install --user` ni bloklaydi,
     # shuning uchun paketlar dastur yonidagi virtual muhitga o'rnatiladi.
     python = venv_python()

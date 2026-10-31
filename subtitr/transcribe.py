@@ -6,10 +6,12 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
-from .core import FFMPEG, MODEL_DIR, Segment, Word, _count, _env_float, emit, model_candidates, normalize_lang_code, run, words_from_segments
+from .core import FFMPEG, MODEL_DIR, Segment, Word, _count, _env_float, emit, model_candidates, normalize_lang_code, run, whisper_confidence, words_from_segments
 from .media import extract_audio, extract_embedded_subtitle, find_sidecar_subtitle, parse_srt, parse_vtt, probe_duration_seconds, strip_tags
 from .clean import is_hallucination
 
@@ -62,6 +64,9 @@ def _groq_transcribe_file(
                     offset + float(value(seg, "start", 0.0) or 0.0),
                     offset + float(value(seg, "end", 0.0) or 0.0),
                     text,
+                    # Groq `verbose_json` da `avg_logprob` qaytaradi, lekin
+                    # u ilgari umuman o'qilmas edi.
+                    whisper_confidence(seg),
                 )
             )
     words: list[Word] = []
@@ -104,6 +109,12 @@ RESCAN_MAX_RETRY = 8       # surilgan qo'shimcha oynalar soni chegarasi
 RESCAN_GAP_MIN = 3.0       # shu soniyadan uzun bo'shliq — nomzod
 RESCAN_GAP_SPEECH = 1.5    # bo'shliqda shuncha soniya nutq bo'lsa qayta o'qiladi
 RESCAN_GAP_MAX_CHECKS = 25 # nechta bo'shliqni tekshirishga arziydi
+
+
+def _mmss(seconds: float) -> str:
+    """Soniyani "mm:ss" ko'rinishiga o'giradi (ogohlantirish matnlari uchun)."""
+    total = max(0, int(seconds))
+    return f"{total // 60:02d}:{total % 60:02d}"
 
 
 def seg_density(seg: Segment) -> float:
@@ -422,10 +433,20 @@ def rescan_swallowed_speech(
         key=lambda s: s.start,
     )
     # Qayta o'qilgan oyna qo'shni segmentga tegib ketishi mumkin — ekranda
-    # ikkita subtitr bir vaqtda chiqmasin
-    for cur, nxt in zip(merged, merged[1:]):
-        if cur.end > nxt.start:
-            cur.end = max(cur.start + 0.2, nxt.start)
+    # ikkita subtitr bir vaqtda chiqmasin.
+    #
+    # `Segment` o'zgarmas (frozen), shuning uchun joyida tuzatish emas —
+    # ustma-ust tushgan bo'lak yangi obyekt bilan almashtiriladi. Ilgari
+    # bu yerda `cur.end = ...` turardi: obyekt kesh orqali ham, sessiya
+    # fayli orqali ham o'tgani uchun uni kim o'zgartirganini kuzatish
+    # qiyin edi.
+    trimmed: list[Segment] = []
+    for i, cur in enumerate(merged):
+        if i + 1 < len(merged) and cur.end > merged[i + 1].start:
+            cur = Segment(cur.start, max(cur.start + 0.2, merged[i + 1].start),
+                          cur.text, cur.confidence)
+        trimmed.append(cur)
+    merged = trimmed
     merged_words = sorted(
         [w for w in words if outside(w.start, w.end)] + kept_new_words,
         key=lambda w: w.start,
@@ -456,7 +477,8 @@ def _local_window_transcriber(model: Any, fallback_lang: str) -> "WindowTranscri
         for seg in seg_iter:
             text = (seg.text or "").strip()
             if text:
-                segs.append(Segment(start + seg.start, start + seg.end, text))
+                segs.append(Segment(start + seg.start, start + seg.end, text,
+                                    whisper_confidence(seg)))
             for w in (getattr(seg, "words", None) or []):
                 wds.append(Word(start + w.start, start + w.end, w.word))
         return segs, wds, getattr(info, "language", "") or ""
@@ -497,39 +519,107 @@ def transcribe_with_groq(
         duration = chunk_sec  # noma'lum — hech bo'lmasa bitta bo'lak
 
     total_chunks = int((duration + chunk_sec - 1) // chunk_sec)
-    segments_all: list[Segment] = []
-    words_all: list[Word] = []
-    detected = ""
-    idx = 0
-    start = 0.0
+    spans: list[tuple[int, float, float]] = []
+    idx, start = 0, 0.0
     while start < duration - 0.05:
-        chunk_path = audio_path.parent / f"chunk_{idx:03d}.ogg"
-        # -ss so'rovdan oldin: tez qidirish, audio uchun aniqligi yetarli.
-        proc = run(
-            [
-                FFMPEG, "-y", "-ss", f"{start:.3f}", "-t", f"{chunk_sec:.3f}",
-                "-i", str(audio_path),
-                "-vn", "-ac", "1", "-ar", "16000",
-                "-c:a", "libopus", "-b:a", "12k",
-                str(chunk_path),
-            ]
-        )
-        if proc.returncode == 0 and chunk_path.exists() and chunk_path.stat().st_size > 0:
-            emit(
-                "progress",
-                message=f"Groq transkripsiya (qism {idx + 1}/{total_chunks})",
-                progress=0.30,
-            )
-            segs, wds, det = _groq_transcribe_file(client, models, chunk_path, language, start)
-            segments_all.extend(segs)
-            words_all.extend(wds)
-            detected = detected or det
-            chunk_path.unlink(missing_ok=True)
+        spans.append((idx, start, min(duration, start + chunk_sec)))
         idx += 1
         start += chunk_sec
 
+    # Bitta bo'lakni kesib, Groq'ga yuboradi. Bo'laklar bir-biriga bog'liq
+    # emas (har biri o'z vaqt siljishi bilan keladi), shuning uchun ularni
+    # parallel yuborish mumkin. Natija INDEKS bo'yicha yig'iladi — tugash
+    # tartibi muhim emas.
+    # `done += 1` atomar emas — progress hisobini qulf bilan himoyalaymiz.
+    progress_lock = threading.Lock()
+    done = 0
+
+    def transcribe_chunk(
+        spec: tuple[int, float, float]
+    ) -> tuple[int, list[Segment], list[Word], str, tuple[float, float] | None]:
+        nonlocal done
+        index, lo, hi = spec
+        chunk_path = audio_path.parent / f"chunk_{index:03d}.ogg"
+        try:
+            # -ss so'rovdan oldin: tez qidirish, audio uchun aniqligi yetarli.
+            proc = run(
+                [
+                    FFMPEG, "-y", "-ss", f"{lo:.3f}", "-t", f"{chunk_sec:.3f}",
+                    "-i", str(audio_path),
+                    "-vn", "-ac", "1", "-ar", "16000",
+                    "-c:a", "libopus", "-b:a", "12k",
+                    str(chunk_path),
+                ]
+            )
+            if proc.returncode != 0 or not chunk_path.exists() or chunk_path.stat().st_size == 0:
+                emit(
+                    "progress",
+                    message=f"Diqqat: {index + 1}-qism audiosi kesilmadi "
+                            f"({_mmss(lo)}-{_mmss(hi)}) — o'sha joy subtitrsiz qoladi",
+                    progress=0.30,
+                )
+                return index, [], [], "", (lo, hi)
+            # Bitta bo'lak tushsa ham butun kino yo'qolmasin.
+            try:
+                segs, wds, det = _groq_transcribe_file(
+                    client, models, chunk_path, language, lo
+                )
+            except Exception as exc:
+                emit(
+                    "progress",
+                    message=f"Diqqat: {index + 1}-qism o'qilmadi "
+                            f"({_mmss(lo)}-{_mmss(hi)}): {exc}",
+                    progress=0.30,
+                )
+                return index, [], [], "", (lo, hi)
+        finally:
+            chunk_path.unlink(missing_ok=True)
+        with progress_lock:
+            done += 1
+            seen = done
+        emit(
+            "progress",
+            message=f"Groq transkripsiya ({seen}/{total_chunks} qism)",
+            progress=0.30,
+        )
+        return index, segs, wds, det, None
+
+    # Audio yuklash matn so'rovidan og'irroq (har bo'lak ~2 MB) va Groq
+    # bepul tarifi daqiqadagi audio sekundini ham cheklaydi — shuning uchun
+    # oqimlar soni tarjimadagidan kamroq. 1 — eski ketma-ket xatti-harakat.
+    workers = max(1, int(os.getenv("GROQ_AUDIO_WORKERS", "2")))
+    if workers == 1 or len(spans) <= 1:
+        results = [transcribe_chunk(spec) for spec in spans]
+    else:
+        with ThreadPoolExecutor(max_workers=min(workers, len(spans))) as pool:
+            results = list(pool.map(transcribe_chunk, spans))
+
+    # Indeks bo'yicha tartiblash: ustma-ust tushgan vaqtlar paydo bo'lmasin.
+    results.sort(key=lambda r: r[0])
+    segments_all: list[Segment] = []
+    words_all: list[Word] = []
+    detected = ""
+    failed: list[tuple[float, float]] = []
+    for _index, segs, wds, det, miss in results:
+        segments_all.extend(segs)
+        words_all.extend(wds)
+        # Til BIRINCHI muvaffaqiyatli bo'lakdan olinadi (tugash tartibidan
+        # emas) — natija har ishda bir xil bo'lsin.
+        detected = detected or det
+        if miss is not None:
+            failed.append(miss)
+
     if not segments_all:
         raise RuntimeError("Groq Whisper bo'laklab transkripsiya qila olmadi")
+    if failed:
+        joined = ", ".join(f"{_mmss(a)}-{_mmss(b)}" for a, b in failed[:5])
+        more = f" (+{len(failed) - 5} ta)" if len(failed) > 5 else ""
+        emit(
+            "progress",
+            message=f"Diqqat: {len(failed)} qism o'qilmadi — {joined}{more}. "
+                    "Shu oraliqlar subtitrsiz qoladi.",
+            progress=0.31,
+        )
     segments_all, words_all = rescan_swallowed_speech(
         _groq_window_transcriber(client, models),
         audio_path, language, segments_all, words_all, source_media,
@@ -602,7 +692,7 @@ def gate_by_speech(
         span = clamp_to_speech(seg.start, seg.end, regions)
         if span is None:
             continue  # nutq yo'q joyda paydo bo'lgan matn — to'qilgan
-        out_segments.append(Segment(span[0], span[1], seg.text))
+        out_segments.append(Segment(span[0], span[1], seg.text, seg.confidence))
     out_words = [w for w in words if clamp_to_speech(w.start, w.end, regions) is not None]
     return out_segments, out_words
 
@@ -615,6 +705,17 @@ def transcribe_with_faster_whisper(
     model_name = os.getenv("WHISPER_MODEL", "small")
     device = os.getenv("WHISPER_DEVICE", "auto")
     compute_type = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
+    # Model ATAYIN keshlanmaydi (modul darajasidagi global emas).
+    #
+    # Shu funksiya bir jarayonda BIR MARTA chaqiriladi (`get_transcription`),
+    # qayta o'qish esa ayni shu `model` obyektini ishlatadi — ya'ni yuklash
+    # allaqachon bir martalik. O'lchangan: 2.16s sovuq, ~0.95s issiq.
+    #
+    # Global keshda ushlab turish FOYDA bermaydi, zarar beradi: model yuzlab
+    # megabayt xotirani egallab, transkripsiya tugagandan keyin ham —
+    # render bosqichi davomida — bo'shamay turadi. Navbat (batch) rejimida
+    # ham yordam bermaydi, chunki ilova HAR VIDEO uchun yangi jarayon
+    # ishga tushiradi (jarayonning o'zi 0.07s).
     model = WhisperModel(model_name, device=device, compute_type=compute_type, download_root=str(MODEL_DIR))
     # Whisper sukut bo'yicha sukunatni ham "eshitadi" va oldingi matnga qarab
     # gapni o'zi to'qib davom ettiradi. Quyidagilar shuni to'xtatadi:
@@ -710,7 +811,8 @@ def transcribe_with_faster_whisper(
             end = seg_words[-1].end if seg_words else seg_end
             start = min(max(start, seg_start), seg_end)
             end = max(min(end, seg_end), seg_start)
-            segments.append(Segment(min(start, end), max(start, end), text))
+            segments.append(Segment(min(start, end), max(start, end), text,
+                                    whisper_confidence(seg)))
         words.extend(seg_words)
     if not segments:
         # Barcha bo'laklar ishonchsizligi uchun chiqarib tashlandi — bu "model
