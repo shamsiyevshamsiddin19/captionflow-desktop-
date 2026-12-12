@@ -4,21 +4,36 @@
 set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TARGET="${SUBTITR_PREFIX:-$HOME/.local/share/SubtitrDesktop}"
+INSTALL_ROOT="$HOME/.local/share"
+TARGET="${SUBTITR_PREFIX:-$INSTALL_ROOT/SubtitrDesktop}"
 APPS="$HOME/.local/share/applications"
 DESKTOP_FILE="$APPS/subtitr-desktop.desktop"
 
 say() { printf '\033[1;36m==> %s\033[0m\n' "$*"; }
 
+# `SUBTITR_PREFIX` faqat foydalanuvchining ilova ma'lumotlari ichidagi
+# bola papkaga ruxsat etiladi. Aks holda keyingi `rm -rf` HOME yoki boshqa
+# muhim papkani o'chirib yuborishi mumkin.
+INSTALL_ROOT="$(realpath -m "$INSTALL_ROOT")"
+TARGET="$(realpath -m "$TARGET")"
+case "$TARGET" in
+  "$INSTALL_ROOT"/*) ;;
+  *)
+    echo "XATO: SUBTITR_PREFIX faqat $INSTALL_ROOT ichidagi bola papka bo'lishi kerak." >&2
+    exit 1
+    ;;
+esac
+
 [ -x "$SRC/subtitr_app" ] || { echo "XATO: subtitr_app topilmadi ($SRC)" >&2; exit 1; }
 
-# Pleyer libmpv ga tayanadi. YO'Q bo'lsa ilova baribir ishlaydi — tahrirlash
-# oynasi jonli pleyer o'rniga kadr ko'rsatadi (u faqat ffmpeg talab qiladi).
-# Shuning uchun bu ogohlantirish, to'xtatuvchi xato emas.
-if ! ldconfig -p 2>/dev/null | grep -q libmpv; then
-  printf '\033[1;33m==> Eslatma: libmpv topilmadi.\033[0m\n'
-  printf '    Tahrirlashda jonli video pleyer o\x27rniga kadr ko\x27rinadi.\n'
-  printf '    Pleyer uchun: sudo apt install libmpv2\n\n'
+# Flutter plagini tizim kutubxonalarini GUI ochilishidan oldin yuklaydi.
+if ! dependencies="$(LC_ALL=C ldd "$SRC/subtitr_app" 2>&1)"; then
+  echo "XATO: Linux paketining kutubxonalarini tekshirib bo‘lmadi." >&2
+  exit 1
+fi
+if grep -F 'not found' <<< "$dependencies" >&2; then
+  echo "XATO: Yuqoridagi kutubxonalarni o‘rnating. libmpv.so.2 uchun: sudo apt install libmpv2" >&2
+  exit 1
 fi
 
 if [ "$SRC" != "$TARGET" ]; then
@@ -44,7 +59,7 @@ Exec=$TARGET/subtitr-desktop
 Icon=$TARGET/app_logo.png
 Terminal=false
 Categories=AudioVideo;Video;
-StartupWMClass=com.example.subtitr_app
+StartupWMClass=uz.shamsiyev.subtitr
 DESKTOP
 chmod +x "$DESKTOP_FILE"
 
@@ -52,6 +67,10 @@ cat > "$TARGET/uninstall.sh" <<UNINST
 #!/usr/bin/env bash
 # Subtitr Desktop ni o'chirish.
 set -e
+case "$TARGET" in
+  "$(printf '%s' "$INSTALL_ROOT")"/*) ;;
+  *) echo "XATO: xavfsiz bo'lmagan uninstall manzili" >&2; exit 1 ;;
+esac
 rm -f "$DESKTOP_FILE"
 rm -rf "$TARGET"
 command -v update-desktop-database >/dev/null && update-desktop-database "$APPS" || true

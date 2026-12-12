@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 from pathlib import Path
 from typing import Any
 
-from .core import CACHE_DIR, MODEL_DIR, Segment, TMP_DIR, Word, safe_stem
+from .core import CACHE_DIR, MODEL_DIR, Segment, TMP_DIR, Word, emit, normalize_lang_code, safe_stem
+
+_log = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -42,8 +45,8 @@ def _load_json(path: Path) -> Any:
 def _save_json(path: Path, data: Any) -> None:
     try:
         path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    except OSError:
-        pass
+    except OSError as exc:
+        _log.debug("kesh yozib bo'lmadi: %s", exc)
 
 
 # Transkripsiya sozlamalari (VAD, anti-hallucination) o'zgarganda eski kesh
@@ -57,7 +60,8 @@ TRANSCRIPTION_CACHE_VERSION = 4
 # kiritganda SHUNI OSHIRING — aks holda eski (yomon) natija keshdan
 # qaytarilaveradi va tuzatish ko'rinmaydi.
 #   2 — yutilgan nutqni topish segmentlar orasidagi teshiklarni ham ko'radi
-TRANSCRIPTION_LOGIC_VERSION = "2"
+#   3 — sidecar/embedded subtitrlar `source_lang` bo'yicha qat'iy filtrlanadi
+TRANSCRIPTION_LOGIC_VERSION = "3"
 
 _CACHE_SIGNATURE_KEYS = (
     "WHISPER_MODEL", "WHISPER_VAD", "WHISPER_MAX_NO_SPEECH", "WHISPER_LOGPROB",
@@ -73,7 +77,7 @@ def transcription_signature() -> str:
     return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:12]
 
 
-def load_transcription(cdir: Path) -> tuple[list[Segment], list[Word], str, str] | None:
+def load_transcription(cdir: Path, source_lang: str = "auto", no_sidecar: bool = False) -> tuple[list[Segment], list[Word], str, str] | None:
     if not _cache_enabled():
         return None
     data = _load_json(cdir / "transcription.json")
@@ -82,6 +86,13 @@ def load_transcription(cdir: Path) -> tuple[list[Segment], list[Word], str, str]
     if int(data.get("v", 1)) != TRANSCRIPTION_CACHE_VERSION:
         return None
     if str(data.get("sig", "")) != transcription_signature():
+        return None
+    cached_tr = str(data.get("transcriber", ""))
+    if no_sidecar and cached_tr.startswith(("sidecar_srt", "embedded_srt")):
+        return None
+    req_lang = normalize_lang_code(source_lang)
+    cached_lang = normalize_lang_code(str(data.get("lang", "")))
+    if req_lang and req_lang != "auto" and cached_lang and cached_lang != "auto" and cached_lang != req_lang:
         return None
     # 4-versiyadan beri to'rtinchi element — ishonch (bo'lmasa None).
     segs = [
@@ -146,6 +157,7 @@ def cache_usage() -> dict[str, Any]:
     """Har bir kesh bo'limining hajmi (bayt)."""
     sections = _sections()
     sizes = {name: _dir_size(path) for name, (path, _label) in sections.items()}
+    sizes["transcripts"] = max(0, sizes["transcripts"] - _dir_size(CACHE_DIR / "sessions"))
     # "work" ichida "downloads" ham bor — qo'shib yubormaslik uchun ayiramiz.
     sizes["work"] = max(0, sizes["work"] - sizes["downloads"])
     return {
@@ -184,11 +196,11 @@ def clear_cache(what: str = "downloads") -> dict[str, Any]:
         path = sections[name][0]
         if not path.is_dir():
             continue
-        if name == "work":
+        if name in {"work", "transcripts"}:
             # TMP_DIR ning o'zini o'chirmaymiz: ichidagi "yuklamalar"
             # alohida bo'lim, qolgani — tashlandiq ish papkalari.
             for item in path.iterdir():
-                if item == sections["downloads"][0]:
+                if item == sections["downloads"][0] or item == CACHE_DIR / "sessions":
                     continue
                 freed += _dir_size(item) if item.is_dir() else item.stat().st_size
                 if item.is_dir():
@@ -200,3 +212,60 @@ def clear_cache(what: str = "downloads") -> dict[str, Any]:
         shutil.rmtree(path, ignore_errors=True)
         path.mkdir(parents=True, exist_ok=True)
     return {"freed": freed, "cleared": names, **cache_usage()}
+
+
+def prune_transcript_cache(
+    cache_dir: Path | None = None,
+    max_dirs: int = 300,
+    max_total_bytes: int = 1024 * 1024 * 1024,  # 1 GB
+) -> int:
+    """Eski transkripsiya kesh papkalarini LRU (eng eski mtime) bo'yicha tozalaydi.
+
+    Agar kesh papkalari soni `max_dirs` dan oshsa yoki umumiy hajm `max_total_bytes` dan
+    oshsa, eng eski papkalar o'chiriladi. Bo'shatilgan baytlarni qaytaradi.
+    """
+    cdir = cache_dir or CACHE_DIR
+    if not cdir.is_dir():
+        return 0
+
+    entries: list[tuple[float, int, Path]] = []
+    total_size = 0
+    try:
+        for item in cdir.iterdir():
+            if item.name == "sessions" or not item.is_dir():
+                continue
+            try:
+                st = item.stat()
+                sz = _dir_size(item)
+                entries.append((st.st_mtime, sz, item))
+                total_size += sz
+            except OSError:
+                continue
+    except OSError:
+        return 0
+
+    if len(entries) <= max_dirs and total_size <= max_total_bytes:
+        return 0
+
+    # Eng eski mtime bo'yicha tartiblaymiz (LRU)
+    entries.sort(key=lambda x: x[0])
+    freed = 0
+    remaining_count = len(entries)
+    remaining_size = total_size
+
+    for _mtime, sz, item in entries:
+        if remaining_count <= max_dirs and remaining_size <= max_total_bytes:
+            break
+        try:
+            shutil.rmtree(item, ignore_errors=True)
+            if not item.exists():
+                freed += sz
+                remaining_size -= sz
+                remaining_count -= 1
+        except OSError:
+            continue
+
+    if freed > 0:
+        _log.info("Eski transkripsiya keshi tozalandi: %d bayt bo'shatildi", freed)
+    return freed
+

@@ -1,13 +1,10 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-/// Thrown when the user aborts a running job via [DesktopProcessorService.cancel].
-class ProcessorCancelled implements Exception {
-  const ProcessorCancelled();
-}
+import 'processor_session_store.dart';
+import 'processor_transport.dart';
 
-typedef _CancelledException = ProcessorCancelled;
+export 'processor_transport.dart' show ProcessorCancelled;
 
 class DesktopVideo {
   const DesktopVideo({
@@ -15,6 +12,7 @@ class DesktopVideo {
     required this.path,
     required this.size,
     required this.subtitleName,
+    required this.subtitlePath,
     this.isDir = false,
   });
 
@@ -22,6 +20,10 @@ class DesktopVideo {
   final String path;
   final int size;
   final String subtitleName;
+
+  /// Video yonidan topilgan subtitrning to'liq yo'li. Nomning o'zi renderga
+  /// yetmaydi: processor import qilishi uchun aynan shu manzil kerak.
+  final String subtitlePath;
   final bool isDir;
 
   factory DesktopVideo.fromJson(Map<String, dynamic> json) {
@@ -30,6 +32,7 @@ class DesktopVideo {
       path: json['path'] as String? ?? '',
       size: json['size'] as int? ?? 0,
       subtitleName: json['subtitleName'] as String? ?? '',
+      subtitlePath: json['subtitle'] as String? ?? '',
       isDir: json['isDir'] as bool? ?? false,
     );
   }
@@ -58,11 +61,11 @@ class ProcessorOutput {
   }
 
   Map<String, dynamic> toJson() => {
-        'kind': kind,
-        'label': label,
-        'path': path,
-        'name': name,
-      };
+    'kind': kind,
+    'label': label,
+    'path': path,
+    'name': name,
+  };
 }
 
 class ProcessorResult {
@@ -106,23 +109,23 @@ class ProcessorResult {
       outDir: json['outDir'] as String? ?? '',
       usage: switch (json['usage']) {
         final Map<dynamic, dynamic> m => {
-            for (final e in m.entries)
-              if (e.value is num) '${e.key}': (e.value as num).toInt(),
-          },
+          for (final e in m.entries)
+            if (e.value is num) '${e.key}': (e.value as num).toInt(),
+        },
         _ => const <String, int>{},
       },
     );
   }
 
   Map<String, dynamic> toJson() => {
-        'outputs': outputs.map((o) => o.toJson()).toList(),
-        'transcriber': transcriber,
-        'translator': translator,
-        'sourceLang': sourceLang,
-        'targetLang': targetLang,
-        'outDir': outDir,
-        'usage': usage,
-      };
+    'outputs': outputs.map((o) => o.toJson()).toList(),
+    'transcriber': transcriber,
+    'translator': translator,
+    'sourceLang': sourceLang,
+    'targetLang': targetLang,
+    'outDir': outDir,
+    'usage': usage,
+  };
 }
 
 /// One subtitle line — the original text plus its (editable) translation.
@@ -135,8 +138,8 @@ class SubtitleSegment {
     this.confidence,
   });
 
-  final double start;
-  final double end;
+  double start;
+  double end;
   String original;
   String translated;
 
@@ -162,12 +165,12 @@ class SubtitleSegment {
   }
 
   Map<String, dynamic> toJson() => {
-        'start': start,
-        'end': end,
-        'original': original,
-        'translated': translated,
-        if (confidence != null) 'confidence': confidence,
-      };
+    'start': start,
+    'end': end,
+    'original': original,
+    'translated': translated,
+    if (confidence != null) 'confidence': confidence,
+  };
 }
 
 /// Result of the `prepare` phase: transcription + translation ready to review
@@ -207,14 +210,36 @@ class PreparedSession {
       translator: json['translator'] as String? ?? '',
       segments: rawSegments is List
           ? rawSegments
-              .whereType<Map>()
-              .map((item) =>
-                  SubtitleSegment.fromJson(Map<String, dynamic>.from(item)))
-              .toList()
+                .whereType<Map>()
+                .map(
+                  (item) =>
+                      SubtitleSegment.fromJson(Map<String, dynamic>.from(item)),
+                )
+                .toList()
           : <SubtitleSegment>[],
       vocabCount: json['vocabCount'] as int? ?? 0,
     );
   }
+}
+
+/// The response from a single-line AI translation request.
+class RetranslatedSegment {
+  const RetranslatedSegment({
+    required this.index,
+    required this.translated,
+    required this.provider,
+  });
+
+  final int index;
+  final String translated;
+  final String provider;
+
+  factory RetranslatedSegment.fromJson(Map<String, dynamic> json) =>
+      RetranslatedSegment(
+        index: (json['index'] as num?)?.toInt() ?? -1,
+        translated: json['translated'] as String? ?? '',
+        provider: json['provider'] as String? ?? '',
+      );
 }
 
 /// One section of the on-disk cache, as reported by `cache-info`.
@@ -232,17 +257,21 @@ class CacheSection {
   final int bytes;
 
   factory CacheSection.fromJson(Map<String, dynamic> json) => CacheSection(
-        name: json['name'] as String? ?? '',
-        label: json['label'] as String? ?? '',
-        path: json['path'] as String? ?? '',
-        bytes: (json['bytes'] as num?)?.toInt() ?? 0,
-      );
+    name: json['name'] as String? ?? '',
+    label: json['label'] as String? ?? '',
+    path: json['path'] as String? ?? '',
+    bytes: (json['bytes'] as num?)?.toInt() ?? 0,
+  );
 }
 
 /// How much disk the app's hidden working folders use. Shown in settings so
 /// the download cache cannot quietly grow to tens of gigabytes unnoticed.
 class CacheUsage {
-  const CacheUsage({required this.sections, required this.total, this.freed = 0});
+  const CacheUsage({
+    required this.sections,
+    required this.total,
+    this.freed = 0,
+  });
 
   final List<CacheSection> sections;
   final int total;
@@ -257,9 +286,9 @@ class CacheUsage {
     return CacheUsage(
       sections: raw is List
           ? raw
-              .whereType<Map>()
-              .map((e) => CacheSection.fromJson(Map<String, dynamic>.from(e)))
-              .toList()
+                .whereType<Map>()
+                .map((e) => CacheSection.fromJson(Map<String, dynamic>.from(e)))
+                .toList()
           : const [],
       total: (json['total'] as num?)?.toInt() ?? 0,
       freed: (json['freed'] as num?)?.toInt() ?? 0,
@@ -294,14 +323,53 @@ class ProcessorProgress {
   final double progress;
 }
 
+/// A remote item returned by yt-dlp's lightweight playlist inspection.
+/// It is metadata only: no video is downloaded until the user selects it.
+class PlaylistEntry {
+  const PlaylistEntry({
+    required this.id,
+    required this.title,
+    required this.url,
+    this.duration = '',
+  });
+
+  final String id;
+  final String title;
+  final String url;
+  final String duration;
+
+  factory PlaylistEntry.fromJson(Map<String, dynamic> json) => PlaylistEntry(
+    id: json['id'] as String? ?? '',
+    title: json['title'] as String? ?? 'Nomsiz video',
+    url: json['url'] as String? ?? '',
+    duration: json['duration'] as String? ?? '',
+  );
+}
+
 class DesktopProcessorService {
-  DesktopProcessorService() : root = _findRoot();
+  DesktopProcessorService({
+    Directory? root,
+    ProcessorTransport? transport,
+    ProcessorSessionStore? sessionStore,
+  }) : root = root ?? _findRoot(),
+       _sessionStore = sessionStore ?? const ProcessorSessionStore() {
+    _transport =
+        transport ??
+        LocalProcessorTransport(
+          root: this.root,
+          environment: () => processEnvironment,
+        );
+  }
 
   final Directory root;
+  final ProcessorSessionStore _sessionStore;
+  late final ProcessorTransport _transport;
 
-  /// Extra environment variables (API keys, model overrides) injected into the
-  /// Python processor at launch. Populated from the in-app settings so no keys
-  /// are ever hard-coded or shipped with the app.
+  /// Provider settings received from the in-app settings screen.
+  ///
+  /// The public shape stays an environment-like map for backwards
+  /// compatibility. API keys in it are deliberately NOT passed as process
+  /// environment variables: they travel in an owner-only temporary file.
   Map<String, String> processEnvironment = const {};
 
   File get script =>
@@ -373,6 +441,28 @@ class DesktopProcessorService {
     return payload['dir'] as String? ?? '';
   }
 
+  Future<({String dir, String file})> logInfo() async {
+    final payload = await _runJson(['log-path']);
+    return (
+      dir: payload['dir'] as String? ?? '',
+      file: payload['file'] as String? ?? '',
+    );
+  }
+
+  Future<String> readLogTail({int maxLines = 200}) async {
+    try {
+      final info = await logInfo();
+      if (info.file.isEmpty) return '';
+      final file = File(info.file);
+      if (!await file.exists()) return '';
+      final lines = await file.readAsLines();
+      if (lines.length <= maxLines) return lines.join('\n');
+      return lines.sublist(lines.length - maxLines).join('\n');
+    } catch (_) {
+      return '';
+    }
+  }
+
   Future<ProcessorResult> process({
     required String videoPath,
     required String mode,
@@ -381,10 +471,16 @@ class DesktopProcessorService {
     required void Function(ProcessorProgress progress) onProgress,
     double fontScale = 1.0,
     String position = 'bottom',
-    String subColor = '#FFE680',
+    String subColor = '#39FF14',
     String origStyle = 'box',
     String quality = '1080',
     bool upscale = false,
+    String? subtitlePath,
+    double subtitleOffset = 0,
+    String? voice,
+    double ducking = 0.18,
+    String container = 'auto',
+    bool noSidecar = false,
   }) async {
     final payload = await _streamProcess([
       'process',
@@ -407,6 +503,18 @@ class DesktopProcessorService {
       '--quality',
       quality,
       if (upscale) '--upscale',
+      if (container != 'auto') ...['--container', container],
+      if (subtitlePath != null && subtitlePath.isNotEmpty) ...[
+        '--subtitle',
+        subtitlePath,
+      ],
+      if (noSidecar) '--no-sidecar',
+      if (subtitleOffset != 0) ...[
+        '--subtitle-offset',
+        subtitleOffset.toString(),
+      ],
+      if (voice != null && voice.isNotEmpty) ...['--voice', voice],
+      if (ducking != 0.18) ...['--ducking', ducking.toString()],
     ], onProgress: onProgress);
     return ProcessorResult.fromJson(payload);
   }
@@ -419,9 +527,17 @@ class DesktopProcessorService {
     required String sourceLang,
     required String targetLang,
     required void Function(ProcessorProgress progress) onProgress,
+    String? subtitlePath,
+    double subtitleOffset = 0,
+    String? voice,
+    double ducking = 0.18,
+    bool noSidecar = false,
+    String quality = '1080',
   }) async {
     final payload = await _streamProcess([
       'prepare',
+      '--quality',
+      quality,
       '--video',
       videoPath,
       '--mode',
@@ -430,6 +546,17 @@ class DesktopProcessorService {
       sourceLang,
       '--target-lang',
       targetLang,
+      if (subtitlePath != null && subtitlePath.isNotEmpty) ...[
+        '--subtitle',
+        subtitlePath,
+      ],
+      if (noSidecar) '--no-sidecar',
+      if (subtitleOffset != 0) ...[
+        '--subtitle-offset',
+        subtitleOffset.toString(),
+      ],
+      if (voice != null && voice.isNotEmpty) ...['--voice', voice],
+      if (ducking != 0.18) ...['--ducking', ducking.toString()],
     ], onProgress: onProgress);
     return PreparedSession.fromJson(payload);
   }
@@ -446,27 +573,39 @@ class DesktopProcessorService {
     required String mode,
     double fontScale = 1.0,
     String position = 'bottom',
-    String subColor = '#FFE680',
+    String subColor = '#39FF14',
     String origStyle = 'box',
   }) async {
     final stamp = DateTime.now().microsecondsSinceEpoch;
     final sep = Platform.pathSeparator;
-    final edits = File('${Directory.systemTemp.path}${sep}subtitr_edits_$stamp.json');
-    final out = File('${Directory.systemTemp.path}${sep}subtitr_live_$stamp.ass');
+    final edits = File(
+      '${Directory.systemTemp.path}${sep}subtitr_edits_$stamp.json',
+    );
+    final out = File(
+      '${Directory.systemTemp.path}${sep}subtitr_live_$stamp.ass',
+    );
     await edits.writeAsString(
       jsonEncode(segments.map((s) => s.toJson()).toList()),
     );
     try {
       final payload = await _runJson([
         'subtitle-file',
-        '--session', sessionPath,
-        '--segments', edits.path,
-        '--out', out.path,
-        '--render-mode', mode,
-        '--font-scale', fontScale.toString(),
-        '--position', position,
-        '--sub-color', subColor,
-        '--orig-style', origStyle,
+        '--session',
+        sessionPath,
+        '--segments',
+        edits.path,
+        '--out',
+        out.path,
+        '--render-mode',
+        mode,
+        '--font-scale',
+        fontScale.toString(),
+        '--position',
+        position,
+        '--sub-color',
+        subColor,
+        '--orig-style',
+        origStyle,
       ]);
       return (
         subtitles: payload['path'] as String? ?? out.path,
@@ -493,28 +632,41 @@ class DesktopProcessorService {
     required String mode,
     double fontScale = 1.0,
     String position = 'bottom',
-    String subColor = '#FFE680',
+    String subColor = '#39FF14',
     String origStyle = 'box',
   }) async {
     final stamp = DateTime.now().microsecondsSinceEpoch;
     final sep = Platform.pathSeparator;
-    final edits = File('${Directory.systemTemp.path}${sep}subtitr_prev_$stamp.json');
-    final out = File('${Directory.systemTemp.path}${sep}subtitr_prev_$stamp.jpg');
+    final edits = File(
+      '${Directory.systemTemp.path}${sep}subtitr_prev_$stamp.json',
+    );
+    final out = File(
+      '${Directory.systemTemp.path}${sep}subtitr_prev_$stamp.jpg',
+    );
     await edits.writeAsString(
       jsonEncode(segments.map((s) => s.toJson()).toList()),
     );
     try {
       final payload = await _runJson([
         'preview',
-        '--session', sessionPath,
-        '--segments', edits.path,
-        '--at', at.toStringAsFixed(3),
-        '--out', out.path,
-        '--render-mode', mode,
-        '--font-scale', fontScale.toString(),
-        '--position', position,
-        '--sub-color', subColor,
-        '--orig-style', origStyle,
+        '--session',
+        sessionPath,
+        '--segments',
+        edits.path,
+        '--at',
+        at.toStringAsFixed(3),
+        '--out',
+        out.path,
+        '--render-mode',
+        mode,
+        '--font-scale',
+        fontScale.toString(),
+        '--position',
+        position,
+        '--sub-color',
+        subColor,
+        '--orig-style',
+        origStyle,
       ]);
       return payload['path'] as String? ?? out.path;
     } finally {
@@ -532,10 +684,11 @@ class DesktopProcessorService {
     required void Function(ProcessorProgress progress) onProgress,
     double fontScale = 1.0,
     String position = 'bottom',
-    String subColor = '#FFE680',
+    String subColor = '#39FF14',
     String origStyle = 'box',
     String quality = '1080',
     bool upscale = false,
+    String container = 'auto',
   }) async {
     // Write the edited segments next to the session so the processor can pick
     // them up (they fully replace the originals for rendering).
@@ -564,6 +717,7 @@ class DesktopProcessorService {
         '--quality',
         quality,
         if (upscale) '--upscale',
+        if (container != 'auto') ...['--container', container],
       ], onProgress: onProgress);
       return ProcessorResult.fromJson(payload);
     } finally {
@@ -581,10 +735,40 @@ class DesktopProcessorService {
     required void Function(ProcessorProgress progress) onProgress,
     String quality = '1080',
   }) async {
-    return _streamProcess(
-      ['download', '--url', url, '--quality', quality],
-      onProgress: onProgress,
-    );
+    return _streamProcess([
+      'download',
+      '--url',
+      url,
+      '--quality',
+      quality,
+    ], onProgress: onProgress);
+  }
+
+  /// Lists at most [limit] playlist/channel entries without downloading them.
+  /// Selected entries are subsequently run one-by-one, preserving cancellation
+  /// and per-video failure reporting in the desktop queue.
+  Future<List<PlaylistEntry>> playlist({
+    required String url,
+    int limit = 25,
+  }) async {
+    final payload = await _runJson([
+      'playlist',
+      '--url',
+      url,
+      '--limit',
+      '$limit',
+    ]);
+    final raw = payload['entries'];
+    return raw is List
+        ? raw
+              .whereType<Map>()
+              .map(
+                (item) =>
+                    PlaylistEntry.fromJson(Map<String, dynamic>.from(item)),
+              )
+              .where((e) => e.url.isNotEmpty)
+              .toList()
+        : const [];
   }
 
   /// Resolves a bundled tool (ffmpeg/ffprobe) next to the app, else PATH.
@@ -604,16 +788,15 @@ class DesktopProcessorService {
   Future<double> probeDuration(String path) async {
     if (path.isEmpty) return 0.0;
     try {
-      final result = await Process.run(
-        resolveTool('ffprobe'),
-        [
-          '-v', 'error',
-          '-show_entries', 'format=duration',
-          '-of', 'default=noprint_wrappers=1:nokey=1',
-          path,
-        ],
-        runInShell: false,
-      );
+      final result = await Process.run(resolveTool('ffprobe'), [
+        '-v',
+        'error',
+        '-show_entries',
+        'format=duration',
+        '-of',
+        'default=noprint_wrappers=1:nokey=1',
+        path,
+      ], runInShell: false);
       if (result.exitCode == 0) {
         return double.tryParse(result.stdout.toString().trim()) ?? 0.0;
       }
@@ -636,278 +819,54 @@ class DesktopProcessorService {
     await Process.run('xdg-open', [path]);
   }
 
-  /// Environment for the processor. Dart merges this over the parent
-  /// environment, so PATH and friends are still inherited.
-  ///
-  /// [ownGroup] is set for long-running jobs only: it tells the processor to
-  /// put itself in its own process group so [cancel] can stop the whole tree
-  /// (python + ffmpeg + yt-dlp) with one signal. It is deliberately NOT set
-  /// for short commands, and never for plain CLI use, where it would stop
-  /// Ctrl+C from reaching the process.
-  Map<String, String>? _envFor({bool ownGroup = false}) {
-    if (processEnvironment.isEmpty && !ownGroup) return null;
-    return {
-      ...processEnvironment,
-      if (ownGroup) 'SUBTITR_OWN_PROCESS_GROUP': '1',
-    };
-  }
-
-  /// The frozen (PyInstaller) processor shipped next to the app, or null when
-  /// only the `.py` source is present. Windows builds carry the `.exe`
-  /// suffix, Linux/macOS ones do not.
-  File? get _frozenProcessor {
-    final file = File(
-      '${root.path}${Platform.pathSeparator}desktop_processor'
-      '${Platform.isWindows ? '.exe' : ''}',
-    );
-    return file.existsSync() ? file : null;
-  }
-
-  Future<ProcessResult> _executeRun(List<String> args) async {
-    final exeFile = _frozenProcessor;
-    if (exeFile != null) {
-      return Process.run(
-        exeFile.path,
-        args,
-        workingDirectory: root.path,
-        runInShell: false,
-        environment: _envFor(),
-        // The processor prints UTF-8 JSON; decode as UTF-8 so non-ASCII
-        // folder/file names (Cyrillic, etc.) are not mangled by the OS ANSI
-        // code page (the Process.run default).
-        stdoutEncoding: utf8,
-        stderrEncoding: utf8,
-      );
-    }
-    final executable = await _pythonExecutable();
-    return Process.run(
-      executable,
-      [script.path, ...args],
-      workingDirectory: root.path,
-      runInShell: Platform.isWindows,
-      environment: _envFor(),
-      stdoutEncoding: utf8,
-      stderrEncoding: utf8,
-    );
-  }
-
-  Future<Process> _executeStart(List<String> args) async {
-    final exeFile = _frozenProcessor;
-    if (exeFile != null) {
-      return Process.start(
-        exeFile.path,
-        args,
-        workingDirectory: root.path,
-        runInShell: false,
-        environment: _envFor(ownGroup: true),
-      );
-    }
-    final executable = await _pythonExecutable();
-    return Process.start(
-      executable,
-      [script.path, ...args],
-      workingDirectory: root.path,
-      runInShell: Platform.isWindows,
-      environment: _envFor(ownGroup: true),
-    );
-  }
-
-  Future<Map<String, dynamic>> _runJson(List<String> args) async {
-    final result = await _executeRun(args);
-    final lines = const LineSplitter().convert(result.stdout.toString());
-    final jsonLine = lines.reversed.firstWhere(
-      (line) => line.trim().startsWith('{'),
-      orElse: () => '',
-    );
-    if (jsonLine.isEmpty) {
-      throw ProcessException(
-        'desktop_processor',
-        args,
-        result.stderr.toString(),
-        result.exitCode,
-      );
-    }
-    final payload = jsonDecode(jsonLine) as Map<String, dynamic>;
-    if (payload['type'] == 'error') {
-      throw StateError(payload['message'] as String? ?? "Noma'lum xato");
-    }
-    return payload;
-  }
-
-  Process? _active;
-  bool _cancelled = false;
-
-  /// Aborts the currently running job (kills the processor and its ffmpeg
-  /// children). Safe to call when nothing is running.
-  /// How long the processor gets to shut down cleanly before it is killed.
-  static const _gracePeriod = Duration(seconds: 4);
-
-  Future<void> cancel() async {
-    final process = _active;
-    if (process == null) return;
-    _cancelled = true;
-
-    if (Platform.isWindows) {
-      // Windows has no graceful equivalent for a console-less child, so the
-      // tree is killed outright. /T covers grandchildren (ffmpeg, yt-dlp).
-      try {
-        await Process.run('taskkill', ['/PID', '${process.pid}', '/T', '/F']);
-      } catch (_) {
-        process.kill(ProcessSignal.sigkill);
-      }
-      return;
-    }
-
-    // POSIX: SIGKILL cannot be caught, so it used to skip the processor's own
-    // cleanup — a half-written .mp4 stayed in the output folder and the job's
-    // temp dir (up to ~1 GB of WAV) stayed in the cache. Ask politely first:
-    // the processor turns SIGTERM into KeyboardInterrupt, so its `finally`
-    // blocks run. Only if it is still alive after the grace period do we kill.
-    //
-    // The signal goes to the whole process GROUP (negative pid) because
-    // `pkill -P` reached direct children only — ffmpeg spawned by yt-dlp
-    // survived as an orphan and kept burning CPU. The processor puts itself
-    // in its own group when SUBTITR_OWN_PROCESS_GROUP is set (see
-    // `core.install_signal_handlers`).
-    final exited = process.exitCode;
-    var stopped = false;
-    exited.whenComplete(() => stopped = true);
-
-    await _signal('-TERM', process.pid);
-    await Future.any([
-      exited,
-      Future<void>.delayed(_gracePeriod),
-    ]);
-    if (stopped) return;
-
-    await _signal('-KILL', process.pid);
-    process.kill(ProcessSignal.sigkill);
-  }
-
-  /// Sends a signal to the processor's process group, falling back to the
-  /// single process when the group send is not permitted.
-  Future<void> _signal(String signal, int pid) async {
-    try {
-      final group = await Process.run('kill', [signal, '-$pid']);
-      if (group.exitCode == 0) return;
-    } catch (_) {
-      // `kill` missing — fall through to the single-process path.
-    }
-    try {
-      await Process.run('kill', [signal, '$pid']);
-    } catch (_) {
-      if (signal == '-KILL') _active?.kill(ProcessSignal.sigkill);
-    }
-  }
+  Future<Map<String, dynamic>> _runJson(List<String> args) =>
+      _transport.runJson(args);
 
   Future<Map<String, dynamic>> _streamProcess(
     List<String> args, {
     required void Function(ProcessorProgress progress) onProgress,
-  }) async {
-    final process = await _executeStart(args);
-    _active = process;
-    _cancelled = false;
-    try {
-      return await _consume(process, onProgress);
-    } finally {
-      // Ilgari `_active = null` faqat muvaffaqiyatli yo'lda bajarilardi:
-      // oqimda xato chiqsa o'lgan jarayon "faol" bo'lib qolar va keyingi
-      // `cancel()` yo'q pid'ga signal yuborardi.
-      _active = null;
-    }
-  }
+  }) => _transport.streamJson(
+    args,
+    onProgress: (event) => onProgress(
+      ProcessorProgress(message: event.message, progress: event.progress),
+    ),
+  );
 
-  Future<Map<String, dynamic>> _consume(
-    Process process,
-    void Function(ProcessorProgress progress) onProgress,
-  ) async {
-    Map<String, dynamic>? donePayload;
-    String? errorMessage;
+  /// Aborts the active processor and its descendants when supported by the
+  /// configured transport. Calling it while idle is harmless.
+  Future<void> cancel() => _transport.cancel();
 
-    // Start reading stderr concurrently to avoid OS pipe buffer deadlock
-    final stderrFuture = process.stderr.transform(utf8.decoder).join();
+  Future<Map<String, dynamic>> yordamchiLogin(
+    String accessCode, {
+    bool autoUpload = true,
+    String rootFolder = 'Кино и сериалы/Фильмы на русском',
+  }) => _runJson([
+    'yordamchi-login',
+    '--code', accessCode.trim(),
+    '--root-folder', rootFolder,
+    if (autoUpload) '--auto-upload',
+  ]);
 
-    await for (final line
-        in process.stdout
-            .transform(utf8.decoder)
-            .transform(const LineSplitter())) {
-      if (!line.trim().startsWith('{')) {
-        continue;
-      }
-      final payload = jsonDecode(line) as Map<String, dynamic>;
-      switch (payload['type']) {
-        case 'progress':
-          onProgress(
-            ProcessorProgress(
-              message: payload['message'] as String? ?? '',
-              progress: (payload['progress'] as num?)?.toDouble() ?? 0,
-            ),
-          );
-          break;
-        case 'done':
-          donePayload = payload;
-          break;
-        case 'error':
-          errorMessage = payload['message'] as String? ?? "Noma'lum xato";
-          break;
-      }
-    }
-
-    final stderr = await stderrFuture;
-    final code = await process.exitCode;
-    if (_cancelled) {
-      throw const _CancelledException();
-    }
-    if (code != 0 || errorMessage != null) {
-      throw StateError(
-        errorMessage ?? stderr.trim().ifEmpty('Jarayon xato bilan tugadi'),
-      );
-    }
-    final payload = donePayload;
-    if (payload == null) {
-      throw StateError(stderr.trim().ifEmpty('Natija kelmadi'));
-    }
-    return payload;
-  }
-
-  static String? _cachedPython;
-
-  /// Locates a usable Python interpreter. A virtualenv shipped next to the
-  /// processor wins (its site-packages already hold groq/openai/gemini), then
-  /// `python3` (the only name that exists on most Linux distros), then `python`.
-  Future<String> _pythonExecutable() async {
-    final cached = _cachedPython;
-    if (cached != null) {
-      return cached;
-    }
-    final sep = Platform.pathSeparator;
-    final venv = Platform.isWindows
-        ? '${root.path}$sep.venv${sep}Scripts${sep}python.exe'
-        : '${root.path}$sep.venv${sep}bin${sep}python';
-    if (File(venv).existsSync()) {
-      return _cachedPython = venv;
-    }
-    for (final name in const ['python3', 'python']) {
-      try {
-        final probe = await Process.run(name, [
-          '--version',
-        ], runInShell: Platform.isWindows);
-        if (probe.exitCode == 0) {
-          return _cachedPython = name;
-        }
-      } catch (_) {
-        // Not on PATH — try the next candidate.
-      }
-    }
-    return _cachedPython = 'python3';
-  }
+  Future<Map<String, dynamic>> yordamchiStatus() =>
+      _runJson(['yordamchi-status']);
 
   static Directory _findRoot() {
     // The processor (desktop_processor.exe/.py) ships next to the app. Search
     // from the running executable's own directory first so we do not depend on
     // the shortcut's working directory, then fall back to the current dir (dev).
+    final executableDirectory = File(Platform.resolvedExecutable).parent;
+    // macOS paketi Python qatlamini `.app/Contents/Resources` ichida olib
+    // yuradi. Bu release DMG'ni mustaqil qiladi: `.app` yonidagi tashqi
+    // fayllar tasodifan o'chib ketsa ham protsessor topiladi.
+    final macRuntime = Platform.isMacOS
+        ? Directory(
+            '${executableDirectory.parent.path}${Platform.pathSeparator}'
+            'Resources${Platform.pathSeparator}SubtitrRuntime',
+          )
+        : null;
     final starts = <Directory>[
-      File(Platform.resolvedExecutable).parent,
+      ?macRuntime,
+      executableDirectory,
       Directory.current.absolute,
     ];
     for (final start in starts) {
@@ -932,8 +891,70 @@ class DesktopProcessorService {
     }
     return Directory.current.absolute;
   }
-}
 
-extension on String {
-  String ifEmpty(String fallback) => isEmpty ? fallback : this;
+  /// Asks the configured translator for just one edited subtitle line.
+  Future<RetranslatedSegment> retranslate({
+    required String sessionPath,
+    required List<SubtitleSegment> segments,
+    required int index,
+  }) async {
+    if (index < 0 || index >= segments.length) {
+      throw ArgumentError.value(index, 'index', 'Mavjud subtitr qatori emas');
+    }
+    final edits = await _writeSegmentsTemp('subtitr_retranslate_', segments);
+    try {
+      final payload = await _streamProcess([
+        'retranslate',
+        '--session',
+        sessionPath,
+        '--segments',
+        edits.path,
+        '--index',
+        index.toString(),
+      ], onProgress: (_) {});
+      return RetranslatedSegment.fromJson(payload);
+    } finally {
+      await _deleteQuietly(edits);
+    }
+  }
+
+  /// Crash-safe local draft next to the prepared session.
+  Future<void> saveDraft({
+    required String sessionPath,
+    required List<SubtitleSegment> segments,
+  }) async {
+    await _sessionStore.saveDraft(
+      sessionPath: sessionPath,
+      segments: segments.map((segment) => segment.toJson()).toList(),
+    );
+  }
+
+  /// Returns a compatible saved draft, or null if missing/corrupt.
+  Future<List<SubtitleSegment>?> loadDraft({
+    required String sessionPath,
+    required int expectedSegments,
+  }) async {
+    final draft = await _sessionStore.loadDraft(
+      sessionPath: sessionPath,
+      expectedSegments: expectedSegments,
+    );
+    return draft?.map(SubtitleSegment.fromJson).toList();
+  }
+
+  Future<void> discardDraft(String sessionPath) =>
+      _sessionStore.deleteQuietly(_sessionStore.draftFile(sessionPath));
+
+  Future<File> _writeSegmentsTemp(
+    String prefix,
+    List<SubtitleSegment> segments,
+  ) async {
+    return _sessionStore.writeSegments(
+      prefix,
+      segments.map((segment) => segment.toJson()).toList(),
+    );
+  }
+
+  Future<void> _deleteQuietly(File file) async {
+    await _sessionStore.deleteQuietly(file);
+  }
 }

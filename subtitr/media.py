@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from .core import FFMPEG, FFPROBE, KINO_DIR, ROOT, SUB_EXTS, Segment, TMP_DIR, VIDEO_EXTS, YTDLP, emit, ensure_dirs, is_url, require_tool, run, stop_child, wrap_lines
+from .core import FFMPEG, FFPROBE, KINO_DIR, MEDIA_EXTS, ROOT, SUB_EXTS, Segment, TMP_DIR, VIDEO_EXTS, YTDLP, emit, ensure_dirs, is_url, normalize_lang_code, require_tool, run, stop_child, wrap_lines
+from .pinterest import download_pinterest_media, is_pinterest_url
 
 
 # Video sifati: foydalanuvchi tanlaydigan maksimal balandlik.
@@ -125,10 +126,9 @@ def normalize_url_for_cache(url: str) -> str:
     return urlunsplit(("", host, path, urlencode(kept), ""))
 
 
-def download_cache_key(url: str) -> str:
-    return hashlib.sha1(
-        normalize_url_for_cache(url).encode("utf-8", "replace")
-    ).hexdigest()[:10]
+def download_cache_key(url: str, quality: str | None = None) -> str:
+    identity = f"{normalize_url_for_cache(url)}|height={quality_height(quality)}"
+    return hashlib.sha256(identity.encode("utf-8", "replace")).hexdigest()[:20]
 
 
 def human_bytes(size: int) -> str:
@@ -163,7 +163,7 @@ def prune_download_cache(dl_dir: Path, keep: Path | None = None) -> int:
     files: list[tuple[float, int, Path]] = []
     total = 0
     for path in dl_dir.iterdir():
-        if not path.is_file() or path.suffix.lower() not in VIDEO_EXTS:
+        if not path.is_file() or path.suffix.lower() not in MEDIA_EXTS:
             continue
         try:
             st = path.stat()
@@ -209,12 +209,22 @@ def download_video(
     Ko'rinadigan papka berilsa (masalan Videos/Yuklab olingan) — o'sha yerga toza
     nom bilan saqlaydi."""
     url = url.strip()
+    if is_pinterest_url(url):
+        return download_pinterest_media(
+            url,
+            dest_dir=dest_dir,
+            use_cache=use_cache,
+            progress_lo=progress_lo,
+            progress_hi=progress_hi,
+            quality=quality,
+        )
+
     if not (os.path.isfile(YTDLP) or shutil.which(YTDLP)):
         raise RuntimeError("yt-dlp topilmadi — havoladan yuklab bo'lmaydi.")
 
     dl_dir = dest_dir or (TMP_DIR / "yuklamalar")
     dl_dir.mkdir(parents=True, exist_ok=True)
-    key = download_cache_key(url)
+    key = download_cache_key(url, quality)
     span = max(0.0, progress_hi - progress_lo)
 
     if use_cache:
@@ -326,6 +336,57 @@ def download_video(
     return final_path
 
 
+def playlist_entries(url: str, limit: int = 25) -> list[dict[str, str]]:
+    """Return a *selection list* for a playlist/channel without downloading it.
+
+    The application deliberately fetches individual selected URLs afterwards.
+    That keeps a channel URL from silently consuming a disk with hundreds of
+    videos and lets the desktop queue report an error per item.
+    """
+    url = (url or "").strip()
+    if not url:
+        raise RuntimeError("Playlist havolasi bo'sh")
+    if not (os.path.isfile(YTDLP) or shutil.which(YTDLP)):
+        raise RuntimeError("yt-dlp topilmadi — playlist o'qib bo'lmaydi.")
+    limit = max(1, min(int(limit), 100))
+    cmd = [
+        YTDLP, "--flat-playlist", "--dump-single-json", "--no-warnings",
+        "--playlist-end", str(limit), *js_runtime_args(), url,
+    ]
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=90,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError("Playlistni o'qib bo'lmadi: " + (proc.stderr or proc.stdout)[-600:])
+    try:
+        payload = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("Playlist javobi o'qilmadi") from exc
+    raw_entries = payload.get("entries") if isinstance(payload, dict) else None
+    if not isinstance(raw_entries, list):
+        raw_entries = [payload] if isinstance(payload, dict) else []
+    entries: list[dict[str, str]] = []
+    for item in raw_entries:
+        if not isinstance(item, dict):
+            continue
+        item_url = str(item.get("webpage_url") or item.get("url") or "").strip()
+        item_id = str(item.get("id") or "").strip()
+        if item_url and not item_url.startswith("http") and item_id:
+            item_url = f"https://www.youtube.com/watch?v={item_id}"
+        if not item_url.startswith("http"):
+            continue
+        entries.append({
+            "id": item_id,
+            "title": str(item.get("title") or item_id or "Nomsiz video"),
+            "url": item_url,
+            "duration": str(item.get("duration") or ""),
+        })
+    if not entries:
+        raise RuntimeError("Playlistda yuklash mumkin bo'lgan video topilmadi")
+    return entries
+
+
 def normalize_video_path(value: str, quality: str | None = None) -> Path:
     if is_url(value):
         return download_video(value, quality=quality)
@@ -339,7 +400,7 @@ def normalize_video_path(value: str, quality: str | None = None) -> Path:
     path = path.resolve()
     if not path.exists():
         raise RuntimeError(f"Video topilmadi: {path}")
-    if path.suffix.lower() not in VIDEO_EXTS:
+    if path.suffix.lower() not in MEDIA_EXTS:
         raise RuntimeError("Bu video formati qo'llab-quvvatlanmaydi")
     return path
 
@@ -362,7 +423,7 @@ def scan(target_dir: str | None = None) -> list[dict[str, Any]]:
                     "subtitleName": "",
                     "isDir": True,
                 })
-            elif path.is_file() and path.suffix.lower() in VIDEO_EXTS:
+            elif path.is_file() and path.suffix.lower() in MEDIA_EXTS:
                 sidecar = find_sidecar_subtitle(path)
                 videos.append({
                     "name": path.name,
@@ -377,14 +438,74 @@ def scan(target_dir: str | None = None) -> list[dict[str, Any]]:
     return videos
 
 
-def find_sidecar_subtitle(video: Path) -> Path | None:
-    for ext in SUB_EXTS:
-        candidate = video.with_suffix(ext)
-        if candidate.exists():
-            return candidate
-    for candidate in video.parent.glob(video.stem + ".*"):
-        if candidate.suffix.lower() in SUB_EXTS:
-            return candidate
+_SUB_LANG_ALIASES: dict[str, str] = {
+    "ru": "ru", "rus": "ru", "russian": "ru", "ruru": "ru",
+    "en": "en", "eng": "en", "english": "en", "enus": "en", "engb": "en",
+    "uz": "uz", "uzb": "uz", "uzbek": "uz",
+    "tr": "tr", "tur": "tr", "turkish": "tr",
+    "ko": "ko", "kor": "ko", "korean": "ko",
+    "ja": "ja", "jpn": "ja", "japanese": "ja",
+    "zh": "zh", "zho": "zh", "chi": "zh", "chinese": "zh",
+    "ar": "ar", "ara": "ar", "arabic": "ar",
+    "de": "de", "deu": "de", "ger": "de", "german": "de",
+    "fr": "fr", "fra": "fr", "fre": "fr", "french": "fr",
+    "es": "es", "spa": "es", "spanish": "es",
+    "kk": "kk", "kaz": "kk", "kazakh": "kk",
+    "ky": "ky", "kir": "ky", "kyrgyz": "ky",
+    "tg": "tg", "tgk": "tg", "tajik": "tg",
+}
+
+
+def _subtitle_file_lang(path: Path) -> str:
+    """Subtitr fayl nomidan til kodini ajratadi (masalan `.rus.srt` -> `'ru'`)."""
+    tokens = [t for t in re.split(r"[._\-\s()\[\]]+", path.stem.lower()) if t]
+    for tok in reversed(tokens[-2:]):
+        if tok in _SUB_LANG_ALIASES:
+            return _SUB_LANG_ALIASES[tok]
+    return ""
+
+
+def find_sidecar_subtitle(video: Path, source_lang: str = "auto") -> Path | None:
+    """Video yonidagi mos subtitr faylini topadi; `source_lang` berilsa boshqa tilni olmaydi."""
+    target = normalize_lang_code(source_lang)
+    if target == "auto":
+        target = ""
+
+    exact_matches = [video.with_suffix(ext) for ext in SUB_EXTS if video.with_suffix(ext).exists()]
+    stem_matches: list[Path] = []
+    try:
+        for candidate in sorted(video.parent.glob(video.stem + ".*")):
+            if candidate.suffix.lower() in SUB_EXTS and candidate not in exact_matches:
+                stem_matches.append(candidate)
+    except OSError:
+        pass
+    all_stem = exact_matches + stem_matches
+
+    if not target:
+        return all_stem[0] if all_stem else None
+
+    # 1. Video nomi bilan bir xil bo'lgan va aynan kerakli tildagi subtitr
+    for c in all_stem:
+        if _subtitle_file_lang(c) == target:
+            return c
+
+    # 2. Til tegisiz aniq video nomidagi subtitr (masalan `kino.srt`)
+    for c in exact_matches:
+        if _subtitle_file_lang(c) == "":
+            return c
+
+    # 3. Papkada bitta video bo'lsa, boshqa nomli lekin aynan kerakli tildagi SRT
+    #    (masalan `Гарри Поттер.mkv` yonida `Harry.Potter.2001.ruRU.srt`)
+    try:
+        entries = list(video.parent.iterdir())
+        video_count = sum(1 for p in entries if p.is_file() and p.suffix.lower() in MEDIA_EXTS)
+        if video_count <= 1:
+            for p in sorted(entries):
+                if p.is_file() and p.suffix.lower() in SUB_EXTS and _subtitle_file_lang(p) == target:
+                    return p
+    except OSError:
+        pass
+
     return None
 
 
@@ -472,6 +593,51 @@ def parse_srt(path: Path) -> list[Segment]:
     return parse_srt_text(read_subtitle_text(path))
 
 
+def parse_ass(path: Path) -> list[Segment]:
+    """Read timed Dialogue lines from an ASS/SSA subtitle file.
+
+    ASS dialogue text has nine fixed CSV fields before text.  Splitting only
+    nine times preserves commas in a spoken line; override tags are removed
+    and ASS line breaks are made normal text before the standard cleaner runs.
+    """
+    in_events = False
+    segments: list[Segment] = []
+    for line in read_subtitle_text(path).replace("\r", "").splitlines():
+        stripped = line.strip()
+        if stripped.lower() == "[events]":
+            in_events = True
+            continue
+        if stripped.startswith("["):
+            in_events = False
+        if not in_events or not stripped.lower().startswith("dialogue:"):
+            continue
+        fields = stripped.split(":", 1)[1].split(",", 9)
+        if len(fields) != 10:
+            continue
+        try:
+            start, end = srt_time_to_seconds(fields[1]), srt_time_to_seconds(fields[2])
+        except (TypeError, ValueError):
+            continue
+        text = re.sub(r"\{[^}]*\}", "", fields[9])
+        text = text.replace(r"\N", " ").replace(r"\n", " ").replace(r"\h", " ")
+        text = strip_tags(text)
+        if text:
+            segments.append(Segment(start, end, text))
+    return segments
+
+
+def parse_subtitle(path: Path) -> list[Segment]:
+    """Parse an explicitly imported SRT, VTT, ASS or SSA file."""
+    suffix = path.suffix.lower()
+    if suffix in {".ass", ".ssa"}:
+        return parse_ass(path)
+    if suffix == ".vtt":
+        return parse_vtt(path)
+    if suffix == ".srt":
+        return parse_srt(path)
+    raise RuntimeError("Faqat SRT, VTT, ASS yoki SSA subtitr fayli import qilinadi")
+
+
 def parse_vtt(path: Path) -> list[Segment]:
     raw = read_subtitle_text(path)
     raw = raw.replace("WEBVTT", "", 1)
@@ -534,12 +700,24 @@ def probe_audio_codec(video: Path) -> str:
     return (proc.stdout or "").strip().splitlines()[0].strip().lower() if proc.stdout.strip() else ""
 
 
-def extract_embedded_subtitle(video: Path, tmp_dir: Path) -> Path | None:
+def probe_audio_stream_count(video: Path) -> int:
+    """Videodagi audio treklar soni; ffprobe ishlamasa 0 qaytaradi."""
+    proc = run([
+        FFPROBE, "-v", "error", "-select_streams", "a",
+        "-show_entries", "stream=index",
+        "-of", "default=noprint_wrappers=1:nokey=1", str(video),
+    ])
+    if proc.returncode != 0:
+        return 0
+    return len([line for line in (proc.stdout or "").splitlines() if line.strip()])
+
+
+def extract_embedded_subtitle(video: Path, tmp_dir: Path, source_lang: str = "auto") -> Path | None:
     proc = run(
         [
             FFPROBE, "-v", "error",
             "-select_streams", "s",
-            "-show_entries", "stream=index,codec_name",
+            "-show_entries", "stream=index,codec_name:stream_tags=language",
             "-of", "json",
             str(video),
         ]
@@ -553,8 +731,31 @@ def extract_embedded_subtitle(video: Path, tmp_dir: Path) -> Path | None:
     streams = data.get("streams") or []
     if not streams:
         return None
+
+    target = normalize_lang_code(source_lang)
+    if target == "auto":
+        target = ""
+
+    chosen_sub_idx: int | None = None
+    if target:
+        untagged_idx: int | None = None
+        for idx, s in enumerate(streams):
+            raw_lang = str((s.get("tags") or {}).get("language") or "").strip().lower()
+            mapped = _SUB_LANG_ALIASES.get(raw_lang, normalize_lang_code(raw_lang) if raw_lang else "")
+            if mapped == target:
+                chosen_sub_idx = idx
+                break
+            if (not raw_lang or raw_lang == "und") and untagged_idx is None:
+                untagged_idx = idx
+        if chosen_sub_idx is None:
+            if untagged_idx is None:
+                return None
+            chosen_sub_idx = untagged_idx
+    else:
+        chosen_sub_idx = 0
+
     out = tmp_dir / "embedded.srt"
-    proc = run([FFMPEG, "-y", "-i", str(video), "-map", "0:s:0", str(out)])
+    proc = run([FFMPEG, "-y", "-i", str(video), "-map", f"0:s:{chosen_sub_idx}", str(out)])
     if proc.returncode == 0 and out.exists() and out.stat().st_size > 0:
         return out
     return None

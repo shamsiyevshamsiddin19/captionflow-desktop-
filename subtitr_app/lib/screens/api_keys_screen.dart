@@ -1,5 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+// Paket `wakelock_plus` orqali keladi, lekin fayl chegarasi pubspecga
+// bevosita kiritishni taqiqlaydi; versiyani baribir uning rasmiy API'si o'qiydi.
+// ignore: depend_on_referenced_packages
+import 'package:package_info_plus/package_info_plus.dart';
 
 import '../services/desktop_processor_service.dart';
 import '../services/settings_store.dart';
@@ -7,7 +11,11 @@ import '../services/settings_store.dart';
 /// Screen where the user enters their own AI provider API keys. Nothing is
 /// bundled with the app; each user pastes their own keys here.
 class ApiKeysScreen extends StatefulWidget {
-  const ApiKeysScreen({super.key, required this.initial, this.loadCache = true});
+  const ApiKeysScreen({
+    super.key,
+    required this.initial,
+    this.loadCache = true,
+  });
 
   final AppSettings initial;
 
@@ -35,10 +43,15 @@ class _ApiKeysScreenState extends State<ApiKeysScreen> {
   bool _obscure = true;
   bool _advanced = false;
   bool _saving = false;
+  late String _preferredProvider;
+  late String _preferredTranscriber;
+  String? _appVersion;
 
   @override
   void initState() {
     super.initState();
+    _preferredProvider = widget.initial.preferredProvider;
+    _preferredTranscriber = widget.initial.preferredTranscriber;
     _groq = TextEditingController(text: widget.initial.groqApiKey);
     _openai = TextEditingController(text: widget.initial.openaiApiKey);
     _gemini = TextEditingController(text: widget.initial.geminiApiKey);
@@ -46,11 +59,29 @@ class _ApiKeysScreenState extends State<ApiKeysScreen> {
     _groqModel = TextEditingController(text: widget.initial.groqWhisperModel);
     _openaiModel = TextEditingController(text: widget.initial.openaiModel);
     _geminiModel = TextEditingController(text: widget.initial.geminiModel);
-    _anthropicModel = TextEditingController(text: widget.initial.anthropicModel);
-    _advanced = widget.initial.groqWhisperModel.isNotEmpty ||
+    _anthropicModel = TextEditingController(
+      text: widget.initial.anthropicModel,
+    );
+    _advanced =
+        widget.initial.groqWhisperModel.isNotEmpty ||
         widget.initial.openaiModel.isNotEmpty ||
         widget.initial.geminiModel.isNotEmpty ||
         widget.initial.anthropicModel.isNotEmpty;
+    _loadVersion();
+  }
+
+  Future<void> _loadVersion() async {
+    try {
+      final info = await PackageInfo.fromPlatform();
+      if (!mounted) return;
+      // Paket build paytida pubspec versiyasini oladi; uni qo'lda yozsak,
+      // yangilanishda ekran ko'rsatgan raqam haqiqiy ilovadan ortda qoladi.
+      final build = info.buildNumber.isEmpty ? '' : '+${info.buildNumber}';
+      setState(() => _appVersion = '${info.version}$build');
+    } catch (_) {
+      // Platforma metama'lumoti olinmasa, sozlamalar ekrani ishlashda
+      // davom etadi; versiya qatori shunchaki ko'rsatilmaydi.
+    }
   }
 
   @override
@@ -77,6 +108,8 @@ class _ApiKeysScreenState extends State<ApiKeysScreen> {
       openaiModel: _openaiModel.text,
       geminiModel: _geminiModel.text,
       anthropicModel: _anthropicModel.text,
+      preferredProvider: _preferredProvider,
+      preferredTranscriber: _preferredTranscriber,
     );
     await _store.save(settings);
     if (!mounted) return;
@@ -103,12 +136,49 @@ class _ApiKeysScreenState extends State<ApiKeysScreen> {
               padding: const EdgeInsets.all(24),
               children: [
                 _InfoBanner(theme: theme),
+                const SizedBox(height: 20),
+                DropdownButtonFormField<String>(
+                  initialValue: _preferredProvider,
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Asosiy tarjima modeli (Provayder)',
+                    prefixIcon: Icon(Icons.psychology_rounded),
+                  ),
+                  items: const [
+                    DropdownMenuItem(value: 'auto', child: Text('Avtomatik (Mavjud eng sifatlisi)')),
+                    DropdownMenuItem(value: 'gemini', child: Text('Google Gemini (Tavsiya)')),
+                    DropdownMenuItem(value: 'openai', child: Text('OpenAI (GPT-4o)')),
+                    DropdownMenuItem(value: 'claude', child: Text('Anthropic Claude')),
+                    DropdownMenuItem(value: 'groq', child: Text('Groq (Llama / Bepul)')),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) setState(() => _preferredProvider = v);
+                  },
+                ),
+                const SizedBox(height: 16),
+                DropdownButtonFormField<String>(
+                  initialValue: _preferredTranscriber,
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Nutqni matnga aylantirish (Whisper)',
+                    prefixIcon: Icon(Icons.mic_rounded),
+                  ),
+                  items: const [
+                    DropdownMenuItem(value: 'auto', child: Text('Avtomatik (Groq bo\'lsa tezkor, aks holda lokal)')),
+                    DropdownMenuItem(value: 'groq', child: Text('Groq Cloud Whisper (Yuqori tezlik)')),
+                    DropdownMenuItem(value: 'faster_whisper', child: Text('Lokal faster-whisper (Oflayn / GPU)')),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) setState(() => _preferredTranscriber = v);
+                  },
+                ),
                 const SizedBox(height: 24),
                 _KeyField(
                   controller: _groq,
                   label: 'Groq API kalit',
                   hint: 'gsk_...',
-                  helper: 'Nutqni matnga aylantirish (Whisper) va tarjima. console.groq.com',
+                  helper:
+                      'Nutqni matnga aylantirish (Whisper) va tarjima. console.groq.com',
                   obscure: _obscure,
                 ),
                 const SizedBox(height: 20),
@@ -178,6 +248,17 @@ class _ApiKeysScreenState extends State<ApiKeysScreen> {
                     color: theme.colorScheme.onSurfaceVariant,
                   ),
                 ),
+                if (_appVersion != null) ...[
+                  const SizedBox(height: 12),
+                  Center(
+                    child: Text(
+                      'Versiya $_appVersion',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ],
                 const Divider(height: 40),
                 _CacheSection(autoLoad: widget.loadCache),
               ],
@@ -296,13 +377,29 @@ class _AdvancedSection extends StatelessWidget {
         ),
         if (expanded) ...[
           const SizedBox(height: 12),
-          _ModelField(controller: groqModel, label: 'Groq Whisper modeli', hint: 'whisper-large-v3'),
+          _ModelField(
+            controller: groqModel,
+            label: 'Groq Whisper modeli',
+            hint: 'whisper-large-v3',
+          ),
           const SizedBox(height: 16),
-          _ModelField(controller: openaiModel, label: 'OpenAI modeli', hint: 'gpt-4o-mini'),
+          _ModelField(
+            controller: openaiModel,
+            label: 'OpenAI modeli',
+            hint: 'gpt-4o-mini',
+          ),
           const SizedBox(height: 16),
-          _ModelField(controller: geminiModel, label: 'Gemini modeli', hint: 'gemini-2.5-flash'),
+          _ModelField(
+            controller: geminiModel,
+            label: 'Gemini modeli',
+            hint: 'gemini-2.5-flash',
+          ),
           const SizedBox(height: 16),
-          _ModelField(controller: anthropicModel, label: 'Claude modeli', hint: 'claude-sonnet-5'),
+          _ModelField(
+            controller: anthropicModel,
+            label: 'Claude modeli',
+            hint: 'claude-sonnet-5',
+          ),
         ],
       ],
     );
@@ -310,7 +407,11 @@ class _AdvancedSection extends StatelessWidget {
 }
 
 class _ModelField extends StatelessWidget {
-  const _ModelField({required this.controller, required this.label, required this.hint});
+  const _ModelField({
+    required this.controller,
+    required this.label,
+    required this.hint,
+  });
   final TextEditingController controller;
   final String label;
   final String hint;
@@ -328,7 +429,6 @@ class _ModelField extends StatelessWidget {
     );
   }
 }
-
 
 /// Disk cache panel.
 ///
@@ -377,9 +477,9 @@ class _CacheSectionState extends State<_CacheSection> {
         content: Text(
           what == 'transcripts'
               ? 'Tayyor matn va tarjimalar o\'chadi. Shu videolarni qayta '
-                  'ishlaganda AI\'ga QAYTADAN pul ketadi.'
+                    'ishlaganda AI\'ga QAYTADAN pul ketadi.'
               : 'Bu fayllar kerak bo\'lganda qaytadan yuklanadi. '
-                  'Tayyor natijalaringizga tegilmaydi.',
+                    'Tayyor natijalaringizga tegilmaydi.',
         ),
         actions: [
           TextButton(
@@ -438,8 +538,9 @@ class _CacheSectionState extends State<_CacheSection> {
             Expanded(
               child: Text(
                 'Disk keshi',
-                style: theme.textTheme.titleMedium
-                    ?.copyWith(fontWeight: FontWeight.w700),
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
               ),
             ),
             if (usage != null)
@@ -464,8 +565,9 @@ class _CacheSectionState extends State<_CacheSection> {
         Text(
           'Yuklangan videolar va ishchi fayllar ko\'rinmas papkada saqlanadi. '
           'Yuklamalar keshi 5 GB dan oshsa eng eskilari o\'zi o\'chadi.',
-          style: theme.textTheme.bodySmall
-              ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
         ),
         if (_error != null) ...[
           const SizedBox(height: 10),
@@ -473,8 +575,9 @@ class _CacheSectionState extends State<_CacheSection> {
             _error!,
             maxLines: 3,
             overflow: TextOverflow.ellipsis,
-            style: theme.textTheme.bodySmall
-                ?.copyWith(color: theme.colorScheme.error),
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.error,
+            ),
           ),
         ],
         if (usage != null) ...[
@@ -518,8 +621,9 @@ class _CacheSectionState extends State<_CacheSection> {
             Expanded(
               child: Text(
                 'Xato hisoboti',
-                style: theme.textTheme.titleMedium
-                    ?.copyWith(fontWeight: FontWeight.w700),
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
               ),
             ),
             TextButton.icon(
@@ -534,8 +638,9 @@ class _CacheSectionState extends State<_CacheSection> {
           'Biror narsa ishlamasa, to\'liq xato izi (traceback) kunlik log '
           'faylida bo\'ladi — ekranda faqat bitta qator ko\'rinadi. '
           'Loglar 14 kundan keyin o\'zi o\'chadi, API kalitlar yozilmaydi.',
-          style: theme.textTheme.bodySmall
-              ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
         ),
       ],
     );

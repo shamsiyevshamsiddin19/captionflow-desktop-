@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-from .core import AI_DISABLED, AI_MIN_SPLIT_BATCH, SOURCE_LANG_NAMES, Segment, TARGET_LANG_NAMES, WORD_RE, _count, _env_float, ai_retry_backoff, ai_throttle, disable_provider, emit, error_kind, log, model_candidates, normalize_word, offline_phrases, offline_words
+from .core import AI_DISABLED, AI_MIN_SPLIT_BATCH, SOURCE_LANG_NAMES, Segment, TARGET_LANG_NAMES, WORD_RE, _count, _env_float, ai_retry_backoff, ai_throttle, disable_provider, emit, error_kind, log, model_candidates, normalize_word, offline_phrases, offline_words, secret
 from .cache import _cache_enabled, _load_json, _save_json
 
 
@@ -44,7 +44,14 @@ def indexed_values(data: dict[str, Any], count: int, fallback: list[str]) -> tup
         if isinstance(value, dict):
             pos = str(value.get("pos") or "").lower().strip()
             lemma = str(value.get("lemma") or value.get("base") or "").strip()
-            value = value.get("t") or value.get("translation") or value.get("text")
+            value = (
+                value.get("t")
+                or value.get("translation")
+                or value.get("text")
+                or value.get("dubbed")
+                or value.get("target")
+                or value.get("result")
+            )
         text = str(value).strip() if value is not None else ""
         out_tr.append(text or fallback[i])
         out_pos.append(pos)
@@ -62,11 +69,17 @@ def ai_providers() -> list[tuple[str, Any]]:
         ("gemini", "GEMINI_API_KEY", translate_gemini),
         ("groq", "GROQ_API_KEY", translate_groq),
     ]
-    return [
+    active = [
         (name, fn)
         for name, env_key, fn in all_providers
-        if os.getenv(env_key) and name not in AI_DISABLED
+        if secret(env_key) and name not in AI_DISABLED
     ]
+    pref = os.getenv("PREFERRED_TRANSLATE_PROVIDER", "").strip().lower()
+    if pref:
+        matched = [p for p in active if p[0] == pref]
+        others = [p for p in active if p[0] != pref]
+        return matched + others
+    return active
 
 
 # Urinishlar soni. 5 ta ko'p edi: har urinish 4 provayderni aylanib chiqadi,
@@ -150,6 +163,35 @@ def subtitle_prompt(target_lang: str, source_lang: str, glossary: dict[str, str]
     )
 
 
+def dubbing_prompt(target_lang: str, source_lang: str, glossary: dict[str, str] | None = None) -> str:
+    """Kino dublyaji uchun maxsus vaqt va og'zaki nutqqa moslashtirilgan prompt."""
+    target_name = TARGET_LANG_NAMES.get(target_lang, target_lang)
+    source_name = SOURCE_LANG_NAMES.get(source_lang, source_lang or "source language")
+    gloss = ""
+    if glossary:
+        pairs = "; ".join(f"{k} = {v}" for k, v in list(glossary.items())[:60])
+        gloss = (
+            "Names/terms glossary — ALWAYS use exactly these target forms for "
+            f"consistency across the whole film: {pairs}\n"
+        )
+    return (
+        "You are an elite cinema dubbing scriptwriter and voice dialogue director.\n"
+        f"Translate spoken film dialogue from {source_name} into natural, punchy spoken {target_name} for voice actors.\n"
+        + gloss +
+        "CRITICAL CINEMA DUBBING RULES:\n"
+        "1. STRICT TIMING BUDGET: Voice actors must speak each line comfortably in the specified max_duration_sec.\n"
+        "   - Spoken Uzbek/Russian natural speed is ~12-14 characters per second (3-4 words/second).\n"
+        "   - Short durations (< 2.0s): keep translation VERY compact and punchy (2-5 words max). Condense thoughts naturally.\n"
+        "   - Medium durations (2.0s - 4.5s): natural spoken phrasing matching human breath.\n"
+        "   - NEVER produce overly long sentences that force robotic 2x speech speedups!\n"
+        "2. VIVID SPOKEN CINEMA STYLE: Use natural colloquial speech, idioms, and live spoken phrasing. No stiff, bookish, or literal translations.\n"
+        "3. EMOTION & INTENSITY: Preserve screams, banter, jokes, questions, pauses, and character persona.\n"
+        "4. For Uzbek: Use modern Latin script with correct apostrophes (o', g').\n"
+        "5. Output format: Return a flat JSON object with the exact same numeric keys: {\"0\": \"tarjima matni\", ...}\n"
+        "No markdown codeblocks, no explanations, pure JSON only."
+    )
+
+
 def ai_translate_batch(
     texts: list[str],
     target_lang: str,
@@ -157,14 +199,27 @@ def ai_translate_batch(
     before: list[str] | None = None,
     after: list[str] | None = None,
     glossary: dict[str, str] | None = None,
+    is_dubbing: bool = False,
+    durations: list[float] | None = None,
 ) -> tuple[list[str], str]:
     if not texts:
         return [], ""
-    prompt = subtitle_prompt(target_lang, source_lang, glossary)
+    prompt = dubbing_prompt(target_lang, source_lang, glossary) if is_dubbing else subtitle_prompt(target_lang, source_lang, glossary)
+    if is_dubbing and durations:
+        tr_map = {
+            str(i): {
+                "text": text,
+                "max_duration_sec": round(float(durations[i]), 2) if i < len(durations) else 2.5,
+            }
+            for i, text in enumerate(texts)
+        }
+    else:
+        tr_map = {str(i): text for i, text in enumerate(texts)}
+
     payload = json.dumps(
         {
             "context_before": before or [],
-            "translate": {str(i): text for i, text in enumerate(texts)},
+            "translate": tr_map,
             "context_after": after or [],
         },
         ensure_ascii=False,
@@ -198,11 +253,15 @@ def ai_translate_batch(
     # jimgina tarjimasiz qolib ketadi.
     if len(texts) > AI_MIN_SPLIT_BATCH:
         half = len(texts) // 2
+        dur_left = durations[:half] if durations else None
+        dur_right = durations[half:] if durations else None
         left, lp = ai_translate_batch(
-            texts[:half], target_lang, source_lang, before, texts[half:half + 4], glossary
+            texts[:half], target_lang, source_lang, before, texts[half:half + 4], glossary,
+            is_dubbing=is_dubbing, durations=dur_left,
         )
         right, rp = ai_translate_batch(
-            texts[half:], target_lang, source_lang, texts[max(0, half - 4):half], after, glossary
+            texts[half:], target_lang, source_lang, texts[max(0, half - 4):half], after, glossary,
+            is_dubbing=is_dubbing, durations=dur_right,
         )
         provider = lp if lp != "offline_dictionary" else rp
         return left + right, provider
@@ -222,7 +281,7 @@ def translate_openai(prompt: str, payload: str) -> str:
     _count("translate")
     from openai import OpenAI
 
-    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+    client = OpenAI(api_key=secret("OPENAI_API_KEY"))
     last_error: Exception | None = None
     for model in model_candidates(
         "OPENAI_MODEL",
@@ -266,7 +325,7 @@ def translate_claude(prompt: str, payload: str) -> str:
     _count("translate")
     from anthropic import Anthropic
 
-    client = Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
+    client = Anthropic(api_key=secret("ANTHROPIC_API_KEY"))
     max_tokens = int(os.getenv("ANTHROPIC_MAX_TOKENS", "8192"))
     # Tarjima uchun "thinking" kerak emas — uni o'chirib token tejaymiz
     # (Sonnet 5 da u sukut bo'yicha YOQILGAN va qo'shimcha token yeydi).
@@ -312,7 +371,7 @@ def translate_gemini(prompt: str, payload: str) -> str:
     from google import genai
     from google.genai import types
 
-    client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+    client = genai.Client(api_key=secret("GEMINI_API_KEY"))
     last_error: Exception | None = None
     # DIQQAT: bu standart `.env.example` dagi GEMINI_MODEL bilan BIR XIL
     # bo'lishi kerak. Ilgari kodda "gemini-2.5-pro", namunada esa
@@ -320,9 +379,9 @@ def translate_gemini(prompt: str, payload: str) -> str:
     # kutganidan ancha qimmat modelga tushib qolardi.
     for model in model_candidates(
         "GEMINI_MODEL",
-        "gemini-2.5-flash",
+        "gemini-3.5-flash-lite",
         "GEMINI_FALLBACK_MODELS",
-        ["gemini-2.5-flash-lite"],
+        ["gemini-3.5-flash", "gemini-2.5-flash"],
     ):
         try:
             resp = client.models.generate_content(
@@ -375,7 +434,7 @@ def translate_groq(prompt: str, payload: str) -> str:
     _count("translate")
     from groq import Groq
 
-    client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+    client = Groq(api_key=secret("GROQ_API_KEY"))
     last_error: Exception | None = None
     candidates = model_candidates(
         "GROQ_TEXT_MODEL",
@@ -477,6 +536,7 @@ def translate_segments(
     progress_hi: float = 0.56,
     cache_path: Path | None = None,
     glossary: dict[str, str] | None = None,
+    is_dubbing: bool = False,
 ) -> tuple[list[Segment], str]:
     # Kattaroq batch = kamroq API chaqiruvi va kamroq takroriy prompt/kontekst
     # tokeni; sifat saqlanadi. Kontekst atigi bir necha satr — pronoun/oxang
@@ -522,14 +582,27 @@ def translate_segments(
         # parallel yuborish natijani o'zgartirmaydi.
         before = [seg.text for seg in segments[max(0, start - ctx):start]]
         after = [seg.text for seg in segments[end_i:end_i + ctx]]
-        translated, used = ai_translate_batch(
-            [seg.text for seg in chunk],
-            target_lang,
-            source_lang=source_lang,
-            before=before,
-            after=after,
-            glossary=glossary,
-        )
+        if is_dubbing:
+            durations = [max(0.3, seg.end - seg.start) for seg in chunk]
+            translated, used = ai_translate_batch(
+                [seg.text for seg in chunk],
+                target_lang,
+                source_lang=source_lang,
+                before=before,
+                after=after,
+                glossary=glossary,
+                is_dubbing=True,
+                durations=durations,
+            )
+        else:
+            translated, used = ai_translate_batch(
+                [seg.text for seg in chunk],
+                target_lang,
+                source_lang=source_lang,
+                before=before,
+                after=after,
+                glossary=glossary,
+            )
         return span, translated, used
 
     def absorb(span: tuple[int, int], translated: list[str], used: str) -> None:
