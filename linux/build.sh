@@ -35,14 +35,14 @@ pkg-config --exists mpv 2>/dev/null \
   || die "libmpv topilmadi — 'sudo apt install libmpv-dev mpv' bajaring"
 
 say "1/5 Flutter Linux release yig'ilmoqda"
-(cd "$APP_DIR" && flutter pub get && flutter build linux --release)
+(cd "$APP_DIR" && flutter pub get && flutter build linux --release --no-tree-shake-icons)
 [ -x "$BUNDLE/subtitr_app" ] || die "bundle topilmadi: $BUNDLE"
 
 say "2/5 Python virtual muhiti tayyorlanmoqda"
 # PEP 668 (Ubuntu 23.04+) tizim Python'iga o'rnatishni bloklaydi — paketlar
 # har doim dastur yonidagi .venv ichida yashaydi.
 if [ ! -x "$ROOT/.venv/bin/python" ]; then
-  python3 -m venv "$ROOT/.venv" \
+  "$(realpath "$(command -v python3)")" -m venv "$ROOT/.venv" \
     || die "venv yaratilmadi — 'sudo apt install python3-venv' kerak bo'lishi mumkin"
 fi
 "$ROOT/.venv/bin/python" -m pip install --upgrade -q pip
@@ -153,8 +153,11 @@ chmod +x "$DIST/install.sh" "$DIST/subtitr-desktop" "$DIST/subtitr_app" "$DIST/t
 
 say "5/5 Arxiv"
 (cd "$ROOT/dist" && tar czf SubtitrDesktop-linux-x64.tar.gz SubtitrDesktop)
+(cd "$ROOT/dist" && sha256sum SubtitrDesktop-linux-x64.tar.gz > SubtitrDesktop-linux-x64.tar.gz.sha256)
+(cd "$ROOT/dist" && sha256sum --check SubtitrDesktop-linux-x64.tar.gz.sha256 >/dev/null)
 
 printf '\n\033[1;32mTayyor:\033[0m %s\n' "$DIST"
 printf '        %s (%s)\n' "$ROOT/dist/SubtitrDesktop-linux-x64.tar.gz" \
   "$(du -h "$ROOT/dist/SubtitrDesktop-linux-x64.tar.gz" | cut -f1)"
+printf '        SHA256: %s\n' "$ROOT/dist/SubtitrDesktop-linux-x64.tar.gz.sha256"
 printf '\nO'"'"'rnatish:  %s\n' "$DIST/install.sh"

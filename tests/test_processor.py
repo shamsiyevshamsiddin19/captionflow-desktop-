@@ -11,6 +11,9 @@ yordamchi so'zlar to'lib ketadi). Shuning uchun har biriga qotirilgan misol.
 from __future__ import annotations
 
 import ast
+import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -872,6 +875,73 @@ class LoggingTests(unittest.TestCase):
         self.assertEqual(dp.core.LOG_DIR.name, "logs")
 
 
+class SessionSecretTests(unittest.TestCase):
+    """GUI kalitni environment emas, qisqa umrli 0600 fayl bilan uzatadi."""
+
+    def test_secret_file_is_memory_only_and_absent_from_proc_environment(self):
+        marker = "unit-test-api-secret-never-in-environment"
+        with tempfile.TemporaryDirectory() as tmp:
+            secret_file = Path(tmp) / "keys.json"
+            secret_file.write_text(
+                json.dumps({"GROQ_API_KEY": marker}), encoding="utf-8"
+            )
+            secret_file.chmod(0o600)
+            # Kalit buyruq satrida ham, `env` argumentida ham yo'q. Bola
+            # protsess faqat yo'lni oladi va core uni `os.environ` ga yozmaydi.
+            env = {
+                key: value
+                for key, value in os.environ.items()
+                if not key.endswith(("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD"))
+            }
+            env["SUBTITR_SECRETS_FILE"] = str(secret_file)
+            script = """
+from subtitr.core import ensure_dirs, secret
+import os
+ensure_dirs()
+raw = open('/proc/self/environ', 'rb').read() if os.path.exists('/proc/self/environ') else b''
+assert b'unit-test-api-secret-never-in-environment' not in raw
+assert os.getenv('GROQ_API_KEY') is None
+assert secret('GROQ_API_KEY') == 'unit-test-api-secret-never-in-environment'
+"""
+            result = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=Path(__file__).resolve().parent.parent,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_insecure_secret_file_is_not_loaded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            secret_file = Path(tmp) / "keys.json"
+            secret_file.write_text('{"GROQ_API_KEY":"must-not-load"}', encoding="utf-8")
+            secret_file.chmod(0o644)
+            original = dict(dp.core._SESSION_SECRETS)
+            old_path = os.environ.get("SUBTITR_SECRETS_FILE")
+            old_key = os.environ.get("GROQ_API_KEY")
+            try:
+                os.environ["SUBTITR_SECRETS_FILE"] = str(secret_file)
+                # Hatto developer `.env` dan qolgan qiymat ham GUI sessionida
+                # subprocess'larga meros bo'lib ketmasligi kerak.
+                os.environ["GROQ_API_KEY"] = "ambient-key-must-be-cleared"
+                dp.core._load_session_secrets()
+                self.assertNotEqual(dp.core.secret("GROQ_API_KEY"), "must-not-load")
+                self.assertNotIn("GROQ_API_KEY", os.environ)
+            finally:
+                dp.core._SESSION_SECRETS.clear()
+                dp.core._SESSION_SECRETS.update(original)
+                if old_path is None:
+                    os.environ.pop("SUBTITR_SECRETS_FILE", None)
+                else:
+                    os.environ["SUBTITR_SECRETS_FILE"] = old_path
+                if old_key is None:
+                    os.environ.pop("GROQ_API_KEY", None)
+                else:
+                    os.environ["GROQ_API_KEY"] = old_key
+
+
 class ParallelTranslationTests(unittest.TestCase):
     """Tarjima to'plamlari parallel yuboriladi.
 
@@ -1231,14 +1301,10 @@ class LivePlayerTests(unittest.TestCase):
         self.assertIn("pkg-config --exists mpv", script)
         self.assertIn("libmpv-dev", script)
 
-    def test_installer_only_warns_about_libmpv(self):
-        """Ilova usiz ham ishlaydi (kadr ko'rish) — o'rnatish to'xtamasin."""
-        script = (Path(__file__).resolve().parent.parent / "linux" / "install.sh").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn("libmpv", script)
-        warn = script[script.index("libmpv"):]
-        self.assertNotIn("exit 1", warn[:600], "libmpv yo'qligi o'rnatishni to'xtatyapti")
+    def test_installer_checks_runtime_libraries_before_copy(self):
+        script = (Path(__file__).resolve().parent.parent / "linux/install.sh").read_text()
+        self.assertLess(script.index('ldd "$SRC/subtitr_app"'), script.index('cp -a "$SRC/."'))
+        self.assertIn("libmpv2", script)
 
 
 class DialogueWrapTests(unittest.TestCase):
@@ -2142,6 +2208,30 @@ class ProviderRetryTests(unittest.TestCase):
         self.assertAlmostEqual(slept[2], 24, delta=2.5)
         self.assertLessEqual(slept[3], 33)
         self.assertGreater(slept[1], slept[0], "backoff o'smadi")
+
+    def test_gate_by_speech_preserves_song_lyrics_when_vad_coverage_is_low(self):
+        """Musiqa yoki qo'shiqlarda Silero VAD past qamrov bersa ham matn yo'qolmasligi kerak."""
+        import subtitr._transcribe_engine as te
+
+        orig_sr = te.speech_regions
+        # Mock VAD which only detects 4 seconds in the intro of a 200s song
+        te.speech_regions = lambda p: [(1.0, 5.0)]
+        try:
+            segs = [
+                dp.core.Segment(1.0, 4.0, "Shine bright like a diamond"),
+                dp.core.Segment(15.0, 19.0, "You and I we are like diamonds"),
+                dp.core.Segment(30.0, 35.0, "A vision of ecstasy"),
+                dp.core.Segment(60.0, 65.0, "Shine bright tonight"),
+                dp.core.Segment(120.0, 125.0, "We are beautiful like diamonds"),
+                dp.core.Segment(180.0, 185.0, "Diamonds in the sky"),
+            ]
+            words = [dp.core.Word(1.0, 2.0, "Shine")]
+            filtered_segs, filtered_words = te.gate_by_speech(segs, words, Path("fake_audio.webm"))
+            # Barcha 6 ta segment to'liq saqlanib qolishi kerak (qo'shiq matni yutilmasin)
+            self.assertEqual(len(filtered_segs), 6)
+            self.assertEqual(filtered_segs[-1].text, "Diamonds in the sky")
+        finally:
+            te.speech_regions = orig_sr
 
 
 if __name__ == "__main__":

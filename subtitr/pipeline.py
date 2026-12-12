@@ -12,14 +12,27 @@ from pathlib import Path
 from typing import Any
 
 from .core import CACHE_DIR, FFMPEG, OUT_DIR, REQUIREMENTS_FILE, Segment, TMP_DIR, USAGE, VENV_DIR, Word, emit, ensure_dirs, normalize_lang_code, require_disk_space, require_tool, reset_usage, run, safe_stem, venv_python
-from .media import normalize_video_path, probe_resolution, quality_height, write_srt
-from .transcribe import get_transcription
+from .media import normalize_video_path, parse_subtitle, probe_duration_seconds, probe_resolution, quality_height, write_srt
+from .transcribe import get_transcription, words_from_segments
 from .cache import _cache_enabled, _load_json, _save_json, cache_dir_for, load_transcription, save_transcription
-from .translate import build_glossary, translate_segments
+from .translate import ai_translate_batch, build_glossary, translate_segments
 from .clean import clean_transcription, enforce_reading_speed, filter_words, polish_segments
 from .vocab import build_vocabulary, entry_helper, is_translit_only
-from .subtitles import ass_fonts_option, burn_subtitles, write_ass
-from .documents import build_reading_blocks, build_sentence_pairs, reading_meta, reading_title, reading_vocab_map, write_docx_transcript, write_docx_vocab, write_md_reading, write_pdf_reading, write_txt_reading, write_txt_transcript, write_txt_vocab
+from .yordamchi_sync import auto_upload_for_video
+from .subtitles import ass_fonts_option, attach_soft_subtitles, burn_subtitles, write_ass
+from .documents import build_reading_blocks, build_sentence_pairs, reading_meta, reading_title, reading_vocab_map, write_csv_vocab, write_docx_transcript, write_docx_vocab, write_md_reading, write_pdf_reading, write_txt_reading, write_txt_transcript, write_txt_vocab
+
+
+def _apply_subtitle_offset(segments: list[Segment], offset: float) -> list[Segment]:
+    """Shift all subtitle times safely, discarding lines wholly before zero."""
+    if not offset:
+        return segments
+    return [
+        Segment(max(0.0, seg.start + offset), max(0.0, seg.end + offset), seg.text,
+                seg.confidence)
+        for seg in segments
+        if seg.end + offset > 0
+    ]
 
 
 def _prepare_data(
@@ -28,6 +41,11 @@ def _prepare_data(
     source_lang: str,
     target_lang: str,
     quality: str | None = None,
+    subtitle_path: str | None = None,
+    subtitle_offset: float = 0.0,
+    voice: str | None = None,
+    ducking: float = 0.18,
+    no_sidecar: bool = False,
 ) -> dict[str, Any]:
     """Transkripsiya + (kerak bo'lsa) tarjima + lug'at. Renderlashga kerak
     bo'lgan hamma narsani lug'at (dict) qilib qaytaradi. `process()` (bir-martalik
@@ -48,19 +66,43 @@ def _prepare_data(
     cdir = cache_dir_for(video)
     try:
         emit("progress", message="Video o'qilmoqda", progress=0.05)
-        # Checkpoint: oldingi ishdan transkripsiyani qayta ishlatamiz (Whisper
-        # sekin/qimmat — takrorlamaslik uchun).
-        cached_tr = load_transcription(cdir)
-        if cached_tr is not None:
-            original, words, detected_lang, transcriber = cached_tr
-            emit("progress", message="Matn keshdan olindi", progress=0.35)
-        else:
-            original, words, detected_lang, transcriber = get_transcription(video, job_tmp, source_lang)
+        imported = Path(subtitle_path).expanduser().resolve() if subtitle_path else None
+        if imported is not None:
+            if not imported.is_file():
+                raise RuntimeError(f"Subtitr fayli topilmadi: {imported}")
+            emit("progress", message=f"Subtitr import qilinmoqda: {imported.name}", progress=0.12)
+            original = parse_subtitle(imported)
             if not original:
-                raise RuntimeError("Nutq/subtitr topilmadi")
-            save_transcription(cdir, original, words, detected_lang, transcriber)
+                raise RuntimeError("Import qilingan subtitrda vaqtli satr topilmadi")
+            words = words_from_segments(original)
+            detected_lang = source_lang if source_lang != "auto" else ""
+            transcriber = "imported_subtitle"
+            emit("progress", message="Tayyor subtitr import qilindi", progress=0.35)
+        else:
+            # Checkpoint: oldingi ishdan transkripsiyani qayta ishlatamiz (Whisper
+            # sekin/qimmat — takrorlamaslik uchun).
+            cached_tr = load_transcription(cdir, source_lang=source_lang, no_sidecar=no_sidecar)
+            if cached_tr is not None:
+                original, words, detected_lang, transcriber = cached_tr
+                emit("progress", message="Matn keshdan olindi", progress=0.35)
+            else:
+                original, words, detected_lang, transcriber = get_transcription(
+                    video, job_tmp, source_lang, no_sidecar=no_sidecar,
+                )
+                if not original:
+                    raise RuntimeError("Nutq/subtitr topilmadi")
+                save_transcription(cdir, original, words, detected_lang, transcriber)
         if not original:
             raise RuntimeError("Nutq/subtitr topilmadi")
+        if subtitle_offset:
+            # Global siljitish import qilingan ham, avval transkripsiya qilingan
+            # satrlarga ham bir xil ishlaydi. Manfiy siljishda boshlanish nolga
+            # qisiladi, butunlay videodan oldinga chiqib ketgan satr tashlanadi.
+            original = _apply_subtitle_offset(original, subtitle_offset)
+            if not original:
+                raise RuntimeError("Vaqt siljishi barcha subtitr satrlarini videodan oldinga olib chiqdi")
+            if imported is not None:
+                words = words_from_segments(original)
 
         # #2 + #3: soxta matnni tozalash va aqlli birlashtirish/bo'lish.
         # (Whisper natijasiga qo'llaymiz; sozlash: SUBTITR_NO_POLISH=1 o'chiradi.)
@@ -85,22 +127,30 @@ def _prepare_data(
         effective_lang = effective_lang or "en"
         emit("progress", message=f"Matn tayyor ({transcriber})", progress=0.35)
 
-        needs_translation = mode in {
-            "dual", "dual_vocab", "translated", "srt", "transcript", "reading", "all",
-        }
+        no_trans = target_lang in {"none", "original", ""}
+        needs_translation = (not no_trans or mode in {"translated", "softsub_translated", "dubbing"}) and (mode in {
+            "dual", "dual_vocab", "translated", "softsub", "softsub_dual", "softsub_translated", "dubbing", "srt", "transcript", "reading", "all",
+        })
         translated: list[Segment] | None = None
         provider = ""
         if needs_translation:
             emit("progress", message="Ismlar izchilligi (glossariy)", progress=0.38)
             glossary = build_glossary(original, target_lang, effective_lang)
-            emit("progress", message="Tarjima qilinmoqda", progress=0.40)
-            tr_cache = cdir / f"translation_{effective_lang}_{target_lang}.json"
+            is_dub = (mode == "dubbing")
+            emit("progress", message="Kino dublyaji uchun jonli tarjima qilinmoqda" if is_dub else "Tarjima qilinmoqda", progress=0.40)
+            tr_cache = (
+                cdir / f"dubbing_translation_{effective_lang}_{target_lang}.json"
+                if is_dub
+                else cdir / f"translation_{effective_lang}_{target_lang}.json"
+            )
             translated, provider = translate_segments(
                 original, target_lang, effective_lang,
                 cache_path=tr_cache, glossary=glossary,
+                is_dubbing=is_dub,
             )
-            # #5 — o'qishga qulay vaqtlar (juda tez o'tib ketmasin).
-            translated = enforce_reading_speed(translated)
+            if not is_dub:
+                # #5 — o'qishga qulay vaqtlar (juda tez o'tib ketmasin).
+                translated = enforce_reading_speed(translated)
 
         # #5 — original subtitr vaqtlarini ham o'qishga qulay qilamiz.
         display_original = enforce_reading_speed(original)
@@ -113,7 +163,11 @@ def _prepare_data(
         # v3 — lug'at tarjimasiga kontekst gapi qo'shildi. Versiya
         # oshirilmasa eski (kontekstsiz, shuning uchun yomonroq) lug'at
         # keshdan qaytarilaverardi va tuzatish ko'rinmasdi.
-        vocab_cache = cdir / f"vocab_v3_{effective_lang}_{target_lang}.json"
+        vocabulary_input = json.dumps(
+            [[(s.start, s.end, s.text) for s in original], [(w.start, w.word) for w in words]], ensure_ascii=False,
+        )
+        signature = hashlib.sha256(vocabulary_input.encode("utf-8")).hexdigest()[:24]
+        vocab_cache = cdir / f"vocab_v3_{effective_lang}_{target_lang}_{signature}.json"
         cached_vocab = _load_json(vocab_cache) if _cache_enabled() else None
         if isinstance(cached_vocab, list) and cached_vocab:
             # Tayyor lug'at bo'lsa, uni HAR QANDAY rejim ishlatadi — tekin.
@@ -164,6 +218,8 @@ def _prepare_data(
             "video": str(video),
             "stem": stem,
             "mode": mode,
+            "voice": voice,
+            "ducking": ducking,
             "sourceLang": effective_lang,
             "targetLang": target_lang,
             "transcriber": transcriber,
@@ -182,8 +238,13 @@ def _prepare_data(
             shutil.rmtree(job_tmp, ignore_errors=True)
 
 
-# Videoga subtitr KUYDIRADIGAN rejimlar (qolganlari faqat fayl yozadi).
-VIDEO_MODES = {"original", "dual", "original_vocab", "dual_vocab", "translated"}
+# Video chiqishi beradigan rejimlar. `softsub` kadrni kuydirmaydi, ammo
+# foydalanuvchi tanlaydigan video natija sifatida qoladi.
+VIDEO_MODES = {
+    "original", "dual", "original_vocab", "dual_vocab", "translated",
+    "softsub", "softsub_dual", "softsub_translated", "softsub_original",
+    "dubbing",
+}
 
 # "Hammasi" rejimi nimalarni beradi. Video BITTA — `dual_vocab` (original +
 # tarjima + lug'at, ya'ni eng to'liq variant).
@@ -272,7 +333,7 @@ def _render_data(job: dict[str, Any]) -> RenderData:
         video=video,
         stem=safe_stem(str(job.get("stem") or video.name)),
         mode=str(job["mode"]),
-        source_lang=str(job.get("sourceLang") or "en"),
+        source_lang=str(job.get("sourceLang") or "auto"),
         target_lang=str(job.get("targetLang") or "uz"),
         transcriber=str(job.get("transcriber") or ""),
         translator=str(job.get("translator") or "none"),
@@ -306,10 +367,14 @@ def _render_outputs(
     """`_prepare_data()` qaytargan (yoki foydalanuvchi tahrirlagan) `job`dan
     SRT/ASS/DOCX fayllar va subtitr kuydirilgan videoni tayyorlaydi."""
     ensure_dirs()
+    # Test yoki boshqa oqim vaqtinchalik papkani tozalab yuborgan bo'lishi
+    # mumkin; mkdtemp mavjud ota papkani talab qiladi.
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
     require_tool("ffmpeg")
     require_tool("ffprobe")
     data = _render_data(job)
     video, stem, mode = data.video, data.stem, data.mode
+    job_tmp = Path(tempfile.mkdtemp(prefix=stem + "_render_", dir=str(TMP_DIR)))
     # Render chiqishi manbaga yaqin hajmda bo'ladi; "all" rejimida ikkita.
     require_disk_space(video, OUT_DIR, factor=2.2)
     effective_lang, target_lang = data.source_lang, data.target_lang
@@ -326,8 +391,15 @@ def _render_outputs(
     needs_vocab = any(m in VOCAB_MODES for m in modes_to_render)
 
     outputs: list[dict[str, str]] = []
-    job_out_dir = OUT_DIR / stem
-    job_out_dir.mkdir(parents=True, exist_ok=True)
+    # mkdir har bir eksportga, parallel ishlarda ham, alohida papka ajratadi.
+    sequence = 1
+    while True:
+        job_out_dir = OUT_DIR / (stem if sequence == 1 else f"{stem} ({sequence})")
+        try:
+            job_out_dir.mkdir()
+            break
+        except FileExistsError:
+            sequence += 1
 
     def add_output(kind: str, label: str, path: Path) -> None:
         outputs.append({"kind": kind, "label": label, "path": str(path), "name": path.name})
@@ -342,6 +414,7 @@ def _render_outputs(
             add_output("srt", "Tarjima SRT", srt_uz)
 
     if "transcript" in modes_to_render:
+        emit("progress", message="Matnli transkript yozilmoqda", progress=0.61)
         txt = job_out_dir / f"{stem}_matn.txt"
         docx = job_out_dir / f"{stem}_matn.docx"
         write_txt_transcript(txt, display_original, translated)
@@ -350,7 +423,7 @@ def _render_outputs(
         add_output("docx", "Matn DOCX", docx)
 
     if "reading" in modes_to_render:
-        emit("progress", message="O'qish uchun matn tayyorlanmoqda", progress=0.63)
+        emit("progress", message="O'qish uchun PDF tayyorlanmoqda", progress=0.63)
         blocks = build_reading_blocks(reading_source)
         title = reading_title(stem)
         meta = reading_meta(blocks, effective_lang)
@@ -367,6 +440,7 @@ def _render_outputs(
         add_output("txt", "Matn TXT", txt)
 
         if translated:
+            emit("progress", message="Tarjimali kitob (PDF) shakllantirilmoqda", progress=0.65)
             tr_blocks = build_reading_blocks(reading_translated or translated)
 
             pdf_par = job_out_dir / f"{stem}_oqish_tarjimali.pdf"
@@ -401,19 +475,38 @@ def _render_outputs(
             add_output("md", "Yordamchi uchun MD", md)
 
     if "vocabulary" in modes_to_render:
+        emit("progress", message="Lug'at fayllari (DOCX, CSV) yozilmoqda", progress=0.67)
         txt = job_out_dir / f"{stem}_lugat.txt"
         docx = job_out_dir / f"{stem}_lugat.docx"
+        csv = job_out_dir / f"{stem}_lugat.csv"
         write_txt_vocab(txt, entries)
         write_docx_vocab(docx, entries)
+        write_csv_vocab(csv, entries)
         add_output("txt", "Lug'at TXT", txt)
         add_output("docx", "Lug'at DOCX", docx)
+        add_output("csv", "Lug'at CSV (Anki/Quizlet)", csv)
 
     render_modes = [m for m in modes_to_render if m in VIDEO_MODES]
     n_render = max(1, len(render_modes))
     for i, render_mode in enumerate(render_modes):
-        emit("progress", message=f"ASS tayyorlanmoqda: {render_mode}", progress=0.66)
+        emit("progress", message=f"ASS tayyorlanmoqda: {render_mode}", progress=0.69)
         ass = job_out_dir / f"{stem}_{render_mode}.ass"
-        out = job_out_dir / f"{stem}_{render_mode}.mp4"
+        # Konteyner formati tanlash:
+        # - MKV: Softsub rejimlarida ASS subtitr uslublarini (ranglar, shriftlar,
+        #   joylashuv) 100% buzmasdan saqlaydi va videoni qayta kodlamasdan 2 soniyada
+        #   muxlaydi. Shuningdek, manba MKV bo'lsa konteyner o'zgartirilmaydi.
+        # - MP4: Hardsub (videoga yopishtirilgan) rejimlarida barcha telefonlar,
+        #   brauzerlar va ijtimoiy tarmoqlar uchun universal standart.
+        pref_container = str(job.get("container", "")).strip().lower()
+        if pref_container in {"mkv", ".mkv"}:
+            out_suffix = ".mkv"
+        elif pref_container in {"mp4", ".mp4"}:
+            out_suffix = ".mp4"
+        elif render_mode.startswith("softsub") or video.suffix.lower() == ".mkv":
+            out_suffix = ".mkv"
+        else:
+            out_suffix = ".mp4"
+        out = job_out_dir / f"{stem}_{render_mode}{out_suffix}"
         # Render, kadr ko'rish va pleyer UCHALASI ham shu yozuvchidan
         # o'tadi — ko'rinish ajralib ketishi mumkin emas.
         _write_mode_ass(
@@ -423,10 +516,108 @@ def _render_outputs(
         # Render progressini bir necha video orasida bo'lib ko'rsatamiz.
         lo = 0.70 + (0.28 * i / n_render)
         hi = 0.70 + (0.28 * (i + 1) / n_render)
-        burn_subtitles(
-            video, ass, out, progress_lo=lo, progress_hi=hi, label=render_mode,
-            max_height=quality_height(quality), upscale=upscale,
-        )
+        if render_mode == "softsub":
+            if data.translated and data.display_original:
+                orig_ass = job_tmp / f"{stem}_orig_soft.ass"
+                trans_ass = job_tmp / f"{stem}_trans_soft.ass"
+                _write_mode_ass(orig_ass, data, "original", font_scale, position, sub_color, orig_style)
+                _write_mode_ass(trans_ass, data, "translated", font_scale, position, sub_color, orig_style)
+                attach_soft_subtitles(
+                    video, trans_ass, out, secondary_sub=orig_ass,
+                    progress_lo=lo, progress_hi=hi, label=render_mode,
+                    lang1="uzb" if data.target_lang.startswith("uz") else data.target_lang,
+                    title1="O'zbekcha (Tarjima)",
+                    lang2="eng" if data.source_lang.startswith("en") else data.source_lang,
+                    title2="Asl til (Original)",
+                )
+            else:
+                attach_soft_subtitles(
+                    video, ass, out, progress_lo=lo, progress_hi=hi, label=render_mode,
+                )
+        elif render_mode == "softsub_dual":
+            dual_ass = job_tmp / f"{stem}_dual_soft.ass"
+            _write_mode_ass(dual_ass, data, "dual", font_scale, position, sub_color, orig_style)
+            attach_soft_subtitles(
+                video, dual_ass, out,
+                progress_lo=lo, progress_hi=hi, label=render_mode,
+                lang1="und",
+                title1="Ikki qatorli (Asl + Tarjima)",
+            )
+        elif render_mode == "softsub_translated":
+            trans_ass = job_tmp / f"{stem}_trans_soft.ass"
+            _write_mode_ass(trans_ass, data, "translated", font_scale, position, sub_color, orig_style)
+            attach_soft_subtitles(
+                video, trans_ass, out,
+                progress_lo=lo, progress_hi=hi, label=render_mode,
+                lang1="uzb" if data.target_lang.startswith("uz") else data.target_lang,
+                title1="Tarjima subtitri",
+            )
+        elif render_mode == "softsub_original":
+            orig_ass = job_tmp / f"{stem}_orig_soft.ass"
+            _write_mode_ass(orig_ass, data, "original", font_scale, position, sub_color, orig_style)
+            attach_soft_subtitles(
+                video, orig_ass, out,
+                progress_lo=lo, progress_hi=hi, label=render_mode,
+                lang1="eng" if data.source_lang.startswith("en") else data.source_lang,
+                title1="Asl til subtitri (Original)",
+            )
+        elif render_mode == "dubbing":
+            from subtitr.dubbing import (
+                build_speech_timeline_wav,
+                create_dubbed_video,
+                mix_dubbed_soundtrack,
+                resolve_voice,
+                separate_audio_stems,
+                synthesize_all_segments,
+            )
+            dub_tmp = job_tmp / "dubbing"
+            dub_tmp.mkdir(parents=True, exist_ok=True)
+            dub_target = data.target_lang
+            raw_voice = job.get("voice") or "uz-UZ-SardorNeural"
+
+            # 1. AI Vokal izolyatsiyasi (Fon musiqasi va chet tili nutqini ajratish)
+            emit("progress", message="AI Vokal izolyatsiyasi (Musiqa va effektlar tozalash)", progress=lo)
+            bg_stem, vocals_stem = separate_audio_stems(
+                video, dub_tmp,
+                progress_cb=lambda p, msg: emit("progress", message=msg, progress=p),
+                progress_lo=lo, progress_hi=lo + (hi - lo) * 0.35,
+            )
+
+            # 2. Studiya darajasidagi ovozlashtirish (Multi-voice va xarakterlar bilan)
+            dub_segments = data.translated or data.display_original
+            placed_clips = synthesize_all_segments(
+                dub_segments, voice=raw_voice, work_dir=dub_tmp,
+                progress_cb=lambda p, msg: emit("progress", message=msg, progress=p),
+                progress_lo=lo + (hi - lo) * 0.35, progress_hi=lo + (hi - lo) * 0.80,
+                target_lang=dub_target, reference_audio=vocals_stem,
+            )
+
+            # 3. Aniq vaqt o'qi bo'yicha yig'ish
+            timeline_wav = dub_tmp / "speech_timeline.wav"
+            total_dur = probe_duration_seconds(video)
+            build_speech_timeline_wav(placed_clips, total_dur, timeline_wav)
+
+            # 4. Kino soundtrack mikshingi
+            emit("progress", message="Kino studiyasi mikshingi va audio mastering", progress=lo + (hi - lo) * 0.85)
+            mixed_audio = dub_tmp / "dubbed_mixed.aac"
+            ducking_vol = float(job["ducking"] if job.get("ducking") is not None else 0.18)
+            mix_dubbed_soundtrack(
+                video, timeline_wav, mixed_audio,
+                ducking_volume=ducking_vol, dynamic=True,
+                isolated_bg_wav=bg_stem,
+            )
+
+            # 5. Ko'p tilli audio yo'lakli video hosil qilish
+            create_dubbed_video(
+                video, mixed_audio, out,
+                ass_subtitle_path=None, target_lang=dub_target,
+                source_lang=data.source_lang, multi_track=True,
+            )
+        else:
+            burn_subtitles(
+                video, ass, out, progress_lo=lo, progress_hi=hi, label=render_mode,
+                max_height=quality_height(quality), upscale=upscale,
+            )
         add_output("video", f"{render_mode} video", out)
 
     # Vocab-li video rejimlar uchun lug'at faylini ham saqlab qo'yamiz.
@@ -436,6 +627,17 @@ def _render_outputs(
             write_txt_vocab(txt, entries)
         add_output("txt", "Lug'at TXT", txt)
 
+    # Yordamchi (y.shamsiyev.uz) avtomatik yuklash yoqilgan bo'lsa — so'z turkumiga ajratib yuklaymiz.
+    try:
+        sentences = [seg.text for seg in (display_original or []) if getattr(seg, "text", "").strip()]
+        uploaded_packs = auto_upload_for_video(video, sentences, effective_lang)
+        if uploaded_packs:
+            emit("progress", message=f"Yordamchiga {len(uploaded_packs)} ta lug'at paketi yuklandi", progress=0.99)
+    except Exception as exc:
+        import logging
+        logging.getLogger("subtitr").warning("Yordamchiga avtomatik yuklashda xatolik: %s", exc)
+
+    shutil.rmtree(job_tmp, ignore_errors=True)
     emit("progress", message="Yakunlandi", progress=1.0)
     return {
         "video": str(video),
@@ -506,7 +708,9 @@ def _write_mode_ass(
     write_ass(
         path,
         data.display_original,
-        data.translated if mode in {"dual", "dual_vocab", "translated"} else None,
+        data.translated if mode in {
+            "dual", "dual_vocab", "translated", "softsub", "softsub_dual", "softsub_translated", "dubbing",
+        } else None,
         data.words if mode in {"original_vocab", "dual_vocab"} else None,
         data.vocab_map,
         data.width,
@@ -515,7 +719,7 @@ def _write_mode_ass(
         position=position,
         trans_color=sub_color,
         orig_style=orig_style,
-        show_original=mode != "translated",
+        show_original=mode not in {"translated", "softsub_translated"},
     )
     return path
 
@@ -608,18 +812,39 @@ def preview_frame(
 def _session_path_for(job: dict[str, Any]) -> Path:
     d = CACHE_DIR / "sessions"
     d.mkdir(parents=True, exist_ok=True)
-    key = hashlib.sha1(str(job.get("video", "")).encode("utf-8", "replace")).hexdigest()[:10]
-    return d / f"{safe_stem(str(job.get('stem') or 'session'))}_{key}.json"
+    # Provayder hisobi va kesh holati o'zgarsa ham ayni tahrir qayta ochiladi.
+    fields = ("sessionVersion", "video", "mode", "sourceLang", "targetLang", "segments", "voice", "ducking")
+    def identity(data: dict[str, Any]) -> list[Any]:
+        return [data.get(field) for field in fields]
+
+    stem = safe_stem(str(job.get("stem") or "session"))
+    old_key = hashlib.sha1(str(job["video"]).encode("utf-8", "replace")).hexdigest()[:10]
+    legacy = d / f"{stem}_{old_key}.json"
+    previous = _load_json(legacy)
+    if isinstance(previous, dict) and identity(previous) == identity(job):
+        return legacy
+    encoded = json.dumps(identity(job), ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return d / f"{stem}_{hashlib.sha256(encoded).hexdigest()[:32]}.json"
 
 
 def prepare_session(video_value: str, mode: str, source_lang: str, target_lang: str,
-                    quality: str | None = None) -> dict[str, Any]:
+                    quality: str | None = None, subtitle_path: str | None = None,
+                    subtitle_offset: float = 0.0, voice: str | None = None,
+                    ducking: float = 0.18, no_sidecar: bool = False) -> dict[str, Any]:
     """Renderlashdan OLDIN transkripsiya+tarjimani tayyorlab, seans faylига saqlaydi.
     Foydalanuvchi tarjimalarni ko'rib/tahrirlab, keyin `render` bilan yakunlaydi."""
-    job = _prepare_data(video_value, mode, source_lang, target_lang, quality=quality)
+    job = _prepare_data(video_value, mode, source_lang, target_lang, quality=quality,
+                        subtitle_path=subtitle_path, subtitle_offset=subtitle_offset,
+                        voice=voice, ducking=ducking, no_sidecar=no_sidecar)
     job["sessionVersion"] = SESSION_VERSION
     session_path = _session_path_for(job)
-    session_path.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+    with tempfile.NamedTemporaryFile(dir=session_path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+    try:
+        temporary.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+        temporary.replace(session_path)
+    finally:
+        temporary.unlink(missing_ok=True)
     return {
         "session": str(session_path),
         "video": job["video"],
@@ -642,15 +867,54 @@ def render_session(
     orig_style: str = "box",
     quality: str | None = None,
     upscale: bool = False,
+    container: str = "auto",
 ) -> dict[str, Any]:
     """Seans faylini (va agar berilgan bo'lsa, tahrirlangan segmentlarni) o'qib,
     videoni renderlaydi."""
     data = _load_session(session_path, segments_path)
+    if container and container != "auto":
+        data["container"] = container
     return _render_outputs(
         data, font_scale=font_scale, position=position,
         sub_color=sub_color, orig_style=orig_style, quality=quality,
         upscale=upscale,
     )
+
+
+def retranslate_session_segment(
+    session_path: str,
+    index: int,
+    segments_path: str | None = None,
+) -> dict[str, Any]:
+    """Translate one editor line again while keeping immediate context.
+
+    The caller may supply its unsaved editor list via segments_path.
+    """
+    data = _load_session(session_path, segments_path)
+    segments = data.get("segments") or []
+    if not isinstance(segments, list) or index < 0 or index >= len(segments):
+        raise RuntimeError("Qayta tarjima qilinadigan subtitr qatori topilmadi")
+    segment = segments[index]
+    if not isinstance(segment, dict):
+        raise RuntimeError("Subtitr qatori buzilgan")
+    original = str(segment.get("original") or "").strip()
+    if not original:
+        raise RuntimeError("Bo'sh asl matnni tarjima qilib bo'lmaydi")
+    before = [str(item.get("original") or "") for item in segments[max(0, index - 2):index]
+              if isinstance(item, dict)]
+    after = [str(item.get("original") or "") for item in segments[index + 1:index + 3]
+             if isinstance(item, dict)]
+    translated, provider = ai_translate_batch(
+        [original],
+        str(data.get("targetLang") or "uz"),
+        source_lang=str(data.get("sourceLang") or ""),
+        before=before,
+        after=after,
+    )
+    value = (translated[0] if translated else "").strip()
+    if not value:
+        raise RuntimeError("AI bu qator uchun tarjima qaytarmadi")
+    return {"index": index, "translated": value, "provider": provider}
 
 
 def process(
@@ -664,8 +928,18 @@ def process(
     orig_style: str = "box",
     quality: str | None = None,
     upscale: bool = False,
+    subtitle_path: str | None = None,
+    subtitle_offset: float = 0.0,
+    voice: str | None = None,
+    ducking: float = 0.18,
+    container: str = "auto",
+    no_sidecar: bool = False,
 ) -> dict[str, Any]:
-    job = _prepare_data(video_value, mode, source_lang, target_lang, quality=quality)
+    job = _prepare_data(video_value, mode, source_lang, target_lang, quality=quality,
+                        subtitle_path=subtitle_path, subtitle_offset=subtitle_offset,
+                        voice=voice, ducking=ducking, no_sidecar=no_sidecar)
+    if container and container != "auto":
+        job["container"] = container
     return _render_outputs(
         job, font_scale=font_scale, position=position,
         sub_color=sub_color, orig_style=orig_style, quality=quality,
@@ -683,6 +957,7 @@ FALLBACK_PACKAGES = [
     "anthropic>=0.40.0",
     "python-docx>=1.1.2",
     "reportlab>=4.0.0",
+    "edge-tts>=7.0.0",
     # Lokal transkripsiya zaxirasi SHU paketdan keladi. Undan ham muhimi:
     # Groq yo'lidagi nutq tekshiruvi (`transcribe.speech_regions`,
     # `_speech_seconds_vad`) ham `faster_whisper.vad` ni import qiladi va

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import threading
 from pathlib import Path
@@ -11,8 +12,15 @@ from .core import FFMPEG, ROOT, Segment, Word, _env_float, emit, log, normalize_
 from .media import probe_audio_codec, probe_duration_seconds, probe_resolution, seconds_to_ass_time
 
 
+_ASS_CONTROL_SLASH_RE = re.compile(r"\\(?=[Nnh])")
+
+
 def ass_escape(text: str) -> str:
-    return (text or "").replace("{", "(").replace("}", ")").replace("\n", r"\N")
+    # Libass `\\` ni bitta literal belgi deb tugatmaydi: undan keyingi `N`,
+    # `n` yoki `h` yana boshqaruv kodi bo'lib qoladi. U+200B ko'rinmaydi va
+    # kenglik egallamaydi, ammo buyruq belgisi uzilishini aniq saqlaydi.
+    escaped = _ASS_CONTROL_SLASH_RE.sub(lambda _match: "\\\u200b", text or "")
+    return escaped.replace("{", "(").replace("}", ")").replace("\n", r"\N")
 
 
 def ass_color(hex_color: str, alpha: str = "00") -> str:
@@ -44,12 +52,8 @@ def layout_for(width: int, height: int, dual: bool, font_scale: float = 1.0) -> 
         "margin_lr": margin_lr,
         "margin_v": max(28, round(height * (0.07 if ar >= 1.0 else 0.15))),
         "cpl": cpl,
-        # Qora kontur matnni fondan ajratadi, lekin 0.13 da u haddan tashqari
-        # qalin chiqardi: Montserrat Black o'zi og'ir shrift, ustiga keng
-        # halqa qo'shilsa harflarning ichi (o, a, e) yopilib, matn iflos
-        # ko'rinadi. 0.062 — 1080p da ~3 px: yorug' sahnada ham ajralib
-        # turadi, lekin harf shakli buzilmaydi.
-        "outline": max(2, round(font_size * _env_float("SUB_OUTLINE_RATIO", 0.062))),
+        # Qora kontur matnni fondan ajratadi. 0.045 — nozik va toza kontur (harflar ichi yopilmaydi)
+        "outline": max(2, round(font_size * _env_float("SUB_OUTLINE_RATIO", 0.045))),
         # Sariq quti uchun: ichki bo'shliq va harflar orasi (montaj uslubida
         # matn quti ichida biroz keng joylashadi).
         "box_pad": max(4, round(font_size * 0.16)),
@@ -65,6 +69,11 @@ def layout_for(width: int, height: int, dual: bool, font_scale: float = 1.0) -> 
 # uchun matn ekranda kuchsiz ko'rinardi. Topilmasa Noto Sans'ga qaytamiz.
 FONTS_DIR = ROOT / "fonts"
 _BUNDLED_FONT = FONTS_DIR / "Montserrat-Black.ttf"
+if not _BUNDLED_FONT.exists():
+    _installed = Path(os.path.expanduser("~/.local/share/SubtitrDesktop/fonts/Montserrat-Black.ttf"))
+    if _installed.exists():
+        _BUNDLED_FONT = _installed
+        FONTS_DIR = _installed.parent
 
 
 def subtitle_font_name() -> str:
@@ -76,7 +85,17 @@ def subtitle_font_name() -> str:
 
 def _filter_escape(value: str) -> str:
     """ffmpeg filtr argumenti uchun yo'lni himoyalash."""
-    return value.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    # `ass` filtri bu belgilarni argument ajratgich deb oladi; shrift papkasi
+    # nomi ulardan birini olsa, to'g'ri yo'l ham bir nechta bo'lakka bo'linadi.
+    return (
+        value.replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("'", "\\'")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+        .replace(",", "\\,")
+        .replace(";", "\\;")
+    )
 
 
 def ass_fonts_option() -> str:
@@ -506,6 +525,10 @@ def burn_subtitles(
             "-vf", vf,
             "-c:v", choice.codec, *choice.args,
             *audio,
+            # Kuydirish natijasida faqat kadrga chizilgan subtitr qoladi.
+            # Manbada avvaldan CC/softsub bo'lsa, ffmpeg uni avtomatik
+            # tanlab yana muxlab qo'ymasligi kerak.
+            "-sn",
             "-movflags", "+faststart",
             "-progress", "pipe:1", "-nostats",
             str(out_path),
@@ -595,3 +618,77 @@ def burn_subtitles(
     if code != 0:
         discard_partial()
         raise RuntimeError("Video render xato: " + (err[-900:] or "noma'lum"))
+
+
+def attach_soft_subtitles(
+    video: Path,
+    ass_path: Path,
+    out_path: Path,
+    secondary_sub: Path | None = None,
+    progress_lo: float = 0.76,
+    progress_hi: float = 0.98,
+    label: str = "",
+    lang1: str = "uzb",
+    title1: str = "O'zbekcha (Tarjima)",
+    lang2: str = "eng",
+    title2: str = "Asl til (Original)",
+) -> None:
+    """ASS yoki SRT ni videoga alohida, o'chirib-yoqiladigan trek qilib qo'shadi.
+    Agar secondary_sub berilsa, 2 ta alohida trek (Track 1: Tarjima, Track 2: Original)
+    muxlanadi."""
+    require_tool("ffmpeg")
+    suffix = out_path.suffix.lower()
+    if suffix == ".mp4":
+        subtitle_codec = "mov_text"
+    elif suffix == ".mkv":
+        subtitle_codec = "copy"
+    else:
+        raise ValueError("Softsub chiqishi faqat .mp4 yoki .mkv bo'lishi mumkin")
+
+    suffix_label = f": {label}" if label else ""
+    emit("progress", message=f"Softsub trek qo'shilmoqda{suffix_label}", progress=progress_lo)
+    cmd = [
+        FFMPEG, "-y",
+        "-fflags", "+genpts",
+        "-i", str(video),
+        "-i", str(ass_path),
+    ]
+    if secondary_sub is not None:
+        cmd += ["-i", str(secondary_sub)]
+        cmd += [
+            "-map", "0:v:0",
+            "-map", "0:a?",
+            "-map", "1:0",
+            "-map", "2:0",
+            "-c:v", "copy",
+            "-c:a", "copy",
+            "-c:s", subtitle_codec,
+            "-metadata:s:s:0", f"language={lang1}",
+            "-metadata:s:s:0", f"title={title1}",
+            "-disposition:s:0", "default",
+            "-metadata:s:s:1", f"language={lang2}",
+            "-metadata:s:s:1", f"title={title2}",
+            "-disposition:s:1", "0",
+        ]
+    else:
+        cmd += [
+            "-map", "0:v:0",
+            "-map", "0:a?",
+            "-map", "1:0",
+            "-c:v", "copy",
+            "-c:a", "copy",
+            "-c:s", subtitle_codec,
+            "-metadata:s:s:0", f"language={lang1}",
+            "-metadata:s:s:0", f"title={title1}",
+            "-disposition:s:0", "default",
+        ]
+    cmd += ["-avoid_negative_ts", "make_zero", str(out_path)]
+
+    proc = run(cmd)
+    if proc.returncode != 0:
+        try:
+            out_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise RuntimeError("Softsub trek qo'shilmadi: " + (proc.stderr[-900:] or "noma'lum"))
+    emit("progress", message=f"Softsub tayyor{suffix_label}", progress=progress_hi)
